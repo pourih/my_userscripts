@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      3.0.3
-// @description  First-strong-letter BiDi directionality and Persian-only Vazirmatn font for Google AI Studio, Gemini, and Together AI, plus a Run settings guard and Firefox UI performance fixes for AI Studio.
+// @version      3.0.4
+// @description  First-strong-letter BiDi directionality, Vazirmatn font strictly for Persian text, AI Studio Run settings guard, and Firefox UI performance optimizations for Google AI Studio.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
 // @match        https://together.ai/*
@@ -105,6 +105,7 @@
     html[data-aistudio-perf="1"] ms-chat-turn {
       content-visibility: auto;
       contain-intrinsic-size: auto 480px;
+      overflow-clip-margin: 40px;
       contain: layout style;
     }
     html[data-aistudio-perf="1"] ms-chat-turn[data-aistudio-perf-hidden="1"] {
