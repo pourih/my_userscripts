@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      3.0.4
-// @description  First-strong-letter BiDi directionality, Vazirmatn font strictly for Persian text, AI Studio Run settings guard, and Firefox UI performance optimizations for Google AI Studio.
+// @version      3.1.0
+// @description  First-strong-letter BiDi directionality, Vazirmatn font strictly for Persian text, Tencent AI Studio support, AI Studio Run settings guard, and Firefox UI performance optimizations for Google AI Studio.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
+// @match        https://aistudio.tencent.ai/*
 // @match        https://together.ai/*
 // @match        https://*.together.ai/*
 // @match        https://*.together.xyz/*
@@ -19,6 +20,7 @@
   'use strict';
 
   const IS_AISTUDIO = location.hostname === 'aistudio.google.com';
+  const IS_TENCENT_AISTUDIO = location.hostname === 'aistudio.tencent.ai';
   const wordSet = (str) => new Set(str.split(' '));
 
   const FIRST_LETTER_RE = /\p{L}/u;
@@ -40,8 +42,8 @@
   const FONT_STYLE_ID = 'userscript-vazirmatn-font-face-style';
   const PERF_STYLE_ID = 'userscript-aistudio-perf-style';
   const PERF_PILL_ID = 'aistudio-perf-pill';
-  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, message-content, model-response, model-thoughts, user-query, user-query-content';
-  const ICON_SELECTOR = 'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols';
+  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, message-content, model-response, model-thoughts, user-query, user-query-content, .hyc-content-text, .hyc-content-md, .hyc-common-markdown, .cherry-previewer';
+  const ICON_SELECTOR = 'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, .t-icon';
 
   // :is(*, #__bidi) boosts specificity to ID level without requiring #__bidi to match.
   const CSS_RULES = `
@@ -57,7 +59,7 @@
       unicode-bidi: plaintext !important;
       text-align: start !important;
     }
-    [contenteditable][data-bidi-fa="1"] :is(p, div, li, span):not(.google-symbols, .mat-icon):is(*, #__bidi) {
+    [contenteditable][data-bidi-fa="1"] :is(p, div, li, span):not(.google-symbols, .mat-icon, .t-icon):is(*, #__bidi) {
       font-family: inherit !important;
     }
     :is(code-block, code-block .code-block-decoration):is(*, #__bidi) {
@@ -157,7 +159,7 @@
   `;
 
   const IGNORED_TAGS = wordSet('SCRIPT STYLE NOSCRIPT TEMPLATE SVG CANVAS VIDEO AUDIO IFRAME MAT-ICON MJX-CONTAINER MATH MATH-BLOCK MATH-INLINE');
-  const IGNORED_CLASSES = 'material-icons material-symbols-outlined material-symbols-rounded material-symbols-sharp google-symbols google-material-icons mat-icon katex MathJax math-block math-inline cdk-visually-hidden sr-only ql-clipboard aistudio-perf-ignore'.split(' ');
+  const IGNORED_CLASSES = 'material-icons material-symbols-outlined material-symbols-rounded material-symbols-sharp google-symbols google-material-icons mat-icon t-icon katex MathJax math-block math-inline cdk-visually-hidden sr-only ql-clipboard aistudio-perf-ignore hy-cherry-markdown__loading-dot'.split(' ');
   const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
   const INLINE_CODE_TAGS = wordSet('CODE KBD SAMP VAR');
   const BLOCK_BOUNDARY_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE PRE TABLE THEAD TBODY TFOOT TR TD TH CAPTION DIV SECTION ARTICLE ASIDE HEADER FOOTER NAV MAIN DL DT DD FIGURE FIGCAPTION DETAILS SUMMARY HR FORM FIELDSET');
@@ -471,7 +473,7 @@
   const lineHasVisibleContent = (seg) => seg.some((n) => n.nodeType === 1 || (n.nodeType === 3 && /\S/.test(n.nodeValue)));
 
   function splitMixedLines(el, fallbackDir) {
-    if (!el.closest(CHAT_CONTENT_SELECTOR)) return false;
+    if (IS_TENCENT_AISTUDIO || !el.closest(CHAT_CONTENT_SELECTOR)) return false;
     if (el.querySelector('[data-bidi-line]')) return true;
     if (!hasMixedLines(el)) return false;
     const preWs = isPreWhitespace(el);
@@ -577,7 +579,7 @@
         const hasBreaks = el.querySelector('br') !== null || (getDirectTextInfo(el).hasNewline && isPreWhitespace(el));
         setStyles(el, { 'unicode-bidi': hasBreaks ? 'plaintext' : 'normal' });
         if (!isIntentionallyCentered(el)) {
-          const align = hasBreaks && !el.closest(CHAT_CONTENT_SELECTOR) && hasMixedLines(el)
+          const align = hasBreaks && (IS_TENCENT_AISTUDIO || !el.closest(CHAT_CONTENT_SELECTOR)) && hasMixedLines(el)
             ? 'start'
             : (targetDir === 'rtl' ? 'right' : 'left');
           setStyles(el, { 'text-align': align });
