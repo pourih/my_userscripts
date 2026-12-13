@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      3.2.0
-// @description  First-strong-letter BiDi directionality, Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, AI Studio Run settings guard, and Firefox UI performance optimizations for Google AI Studio.
+// @version      3.3.0
+// @description  First-strong-letter BiDi directionality, Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio background shield, stream recovery, full-height editor, completion ding, Run settings guard, and Perf kill-switch.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
 // @match        https://aistudio.tencent.ai/*
@@ -11,6 +11,7 @@
 // @match        https://*.together.ai/*
 // @match        https://*.together.xyz/*
 // @run-at       document-start
+// @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        GM_addStyle
@@ -25,6 +26,13 @@
   const IS_DEEPSEEK = location.hostname === 'chat.deepseek.com';
   const IS_REACT_CHAT = IS_TENCENT_AISTUDIO || IS_DEEPSEEK;
   const wordSet = (str) => new Set(str.split(' '));
+
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const pageDoc = pageWin.document || document;
+  const hasExportFn = typeof exportFunction === 'function';
+  const hasCloneInto = typeof cloneInto === 'function';
+  const exportFn = (fn, target = pageWin, opts) => (hasExportFn ? exportFunction(fn, target, opts) : fn);
+  const toPageObj = (obj, target = pageWin, opts) => (hasCloneInto ? cloneInto(obj, target, opts) : obj);
 
   const FIRST_LETTER_RE = /\p{L}/u;
   const ALL_LETTERS_RE = /\p{L}/gu;
@@ -45,8 +53,10 @@
   const FONT_STYLE_ID = 'userscript-vazirmatn-font-face-style';
   const PERF_STYLE_ID = 'userscript-aistudio-perf-style';
   const PERF_PILL_ID = 'aistudio-perf-pill';
+  const PERF_STORAGE_KEY = 'aistudio_perf_enabled_v1';
   const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, message-content, model-response, model-thoughts, user-query, user-query-content, .hyc-content-text, .hyc-content-md, .hyc-common-markdown, .cherry-previewer, .ds-markdown, .ds-collapsible-text';
   const ICON_SELECTOR = 'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, .t-icon, .ds-icon';
+  const PROMPT_COMPOSER_SELECTOR = 'ms-prompt-box, ms-prompt-input-wrapper';
 
   // :is(*, #__bidi) boosts specificity to ID level without requiring #__bidi to match.
   const CSS_RULES = `
@@ -124,6 +134,107 @@
       overflow: hidden !important;
       pointer-events: none !important;
     }
+    /* Full-height inline editor for ms-chat-turn only (leaves bottom prompt composer untouched) */
+    html[data-aistudio-perf="1"] ms-chat-turn:has(textarea, [contenteditable="true"]) {
+      content-visibility: visible !important;
+      contain: none !important;
+      overflow: visible !important;
+      max-height: none !important;
+    }
+    html[data-aistudio-perf="1"] ms-chat-turn :is(ms-autosize-textarea, ms-chunk-editor, .chunk-editor-main):has(textarea),
+    html[data-aistudio-perf="1"] ms-chat-turn div:has(> ms-autosize-textarea),
+    html[data-aistudio-perf="1"] ms-chat-turn div:has(> textarea) {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    html[data-aistudio-perf="1"] ms-chat-turn ms-autosize-textarea::after {
+      max-height: none !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+    }
+    html[data-aistudio-perf="1"] ms-chat-turn textarea {
+      max-height: none !important;
+      overflow-y: hidden !important;
+      overflow-x: hidden !important;
+      box-sizing: border-box !important;
+      padding-top: 6px !important;
+      padding-bottom: 18px !important;
+      resize: none !important;
+    }
+    html[data-aistudio-perf="1"] ms-chat-turn [contenteditable="true"] {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    /* Inline recovered partial response card */
+    .aistudio-recovery-box {
+      margin-top: 10px;
+      border: 1px solid rgba(255, 193, 7, 0.45);
+      border-radius: 10px;
+      background: rgba(255, 193, 7, 0.08);
+      color: inherit;
+      font-size: 13px;
+      line-height: 1.5;
+      overflow: hidden;
+    }
+    .aistudio-recovery-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      user-select: none;
+      background: rgba(255, 193, 7, 0.12);
+    }
+    .aistudio-recovery-title {
+      font-weight: 600;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .aistudio-recovery-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .aistudio-recovery-btn {
+      background: #2b2d31;
+      color: #e3e3e3;
+      border: 1px solid #4d5157;
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+    .aistudio-recovery-body {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 55vh;
+      overflow-y: auto;
+    }
+    .aistudio-recovery-box[data-collapsed="1"] .aistudio-recovery-body {
+      display: none;
+    }
+    .aistudio-recovery-section-label {
+      font-size: 11px;
+      font-weight: 600;
+      opacity: 0.75;
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .aistudio-recovery-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0;
+    }
     #${PERF_PILL_ID} {
       position: fixed;
       bottom: 10px;
@@ -162,7 +273,7 @@
   `;
 
   const IGNORED_TAGS = wordSet('SCRIPT STYLE NOSCRIPT TEMPLATE SVG CANVAS VIDEO AUDIO IFRAME MAT-ICON MJX-CONTAINER MATH MATH-BLOCK MATH-INLINE');
-  const IGNORED_CLASSES = 'material-icons material-symbols-outlined material-symbols-rounded material-symbols-sharp google-symbols google-material-icons mat-icon t-icon ds-icon ds-lottie-toggle-icon ds-markdown-cite ds-focus-ring katex MathJax math-block math-inline cdk-visually-hidden sr-only ql-clipboard aistudio-perf-ignore hy-cherry-markdown__loading-dot'.split(' ');
+  const IGNORED_CLASSES = 'material-icons material-symbols-outlined material-symbols-rounded material-symbols-sharp google-symbols google-material-icons mat-icon t-icon ds-icon ds-lottie-toggle-icon ds-markdown-cite ds-focus-ring katex MathJax math-block math-inline cdk-visually-hidden sr-only ql-clipboard aistudio-perf-ignore aistudio-recovery-box hy-cherry-markdown__loading-dot'.split(' ');
   const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
   const INLINE_CODE_TAGS = wordSet('CODE KBD SAMP VAR');
   const BLOCK_BOUNDARY_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE PRE TABLE THEAD TBODY TFOOT TR TD TH CAPTION DIV SECTION ARTICLE ASIDE HEADER FOOTER NAV MAIN DL DT DD FIGURE FIGCAPTION DETAILS SUMMARY HR FORM FIELDSET');
@@ -182,18 +293,33 @@
     ['left', 'right', 'left', 'right']
   ];
 
-  const observedRoots = new WeakSet();
+  let perfEnabled = true;
+  if (IS_AISTUDIO) {
+    try {
+      if (localStorage.getItem(PERF_STORAGE_KEY) === '0') perfEnabled = false;
+    } catch {}
+  }
+  const isFeatureActive = () => !IS_AISTUDIO || perfEnabled;
+
+  const observedRoots = new Set();
   const flipTracker = new WeakMap();
+  const origDirMap = new WeakMap();
   const styledByScript = new WeakSet();
   const preservedInsets = new WeakSet();
+  const trackedStyledEls = new Set();
+  const trackedFontEls = new Set();
+  const origEditorStyles = new Map();
+  const gmStyleElements = new Map();
   const dirtyElements = new Set();
   const pendingSettleNodes = new Set();
   const gmInjectedStyles = new Set();
-  const aiStudioHooks = { onGuard: null, onPerf: null };
+  const aiStudioHooks = { onGuard: null, onPerf: null, onKeepalive: null, onEditSync: null };
+
   let pendingSettleFullScan = false;
   let flushScheduled = false;
   let settleTimer = null;
   let fontFallbackCss = null;
+  let fontLoadedFace = null;
 
   const isPreWhitespace = (el) => el.nodeType === 1 && getComputedStyle(el).whiteSpace.startsWith('pre');
   const isCollapsiblePreDiv = (el) => el.tagName === 'DIV' && el.children.length === 1 && el.firstElementChild.tagName === 'SPAN' && isPreWhitespace(el.firstElementChild);
@@ -223,6 +349,7 @@
 
   function upsertStyle(root, id, cssText) {
     if (!root || !cssText) return;
+    if (IS_AISTUDIO && !perfEnabled && id !== PERF_STYLE_ID) return;
     const isDoc = root instanceof Document;
     const target = isDoc ? (root.head || root.documentElement) : root;
     if (!target) return;
@@ -235,13 +362,33 @@
     } else if (isDoc && root.head && style.parentElement !== root.head) {
       root.head.appendChild(style);
     }
+    if (style.sheet) style.sheet.disabled = false;
     if (isDoc && root.head && style.isConnected && !style.sheet && !gmInjectedStyles.has(id) && typeof GM_addStyle === 'function') {
-      GM_addStyle(cssText);
+      const gmEl = GM_addStyle(cssText);
+      if (gmEl) gmStyleElements.set(id, gmEl);
       gmInjectedStyles.add(id);
     }
   }
 
+  function removeStyleById(root, id) {
+    if (!root) return;
+    const isDoc = root instanceof Document;
+    const style = isDoc ? root.getElementById(id) : root.querySelector(`#${id}`);
+    if (style) {
+      if (style.sheet) style.sheet.disabled = true;
+      style.remove();
+    }
+    const gmEl = gmStyleElements.get(id);
+    if (gmEl) {
+      if (gmEl.sheet) gmEl.sheet.disabled = true;
+      gmEl.remove?.();
+      gmStyleElements.delete(id);
+      gmInjectedStyles.delete(id);
+    }
+  }
+
   function injectRootStyles(root) {
+    if (!isFeatureActive()) return;
     upsertStyle(root, STYLE_ID, CSS_RULES);
     if (fontFallbackCss) upsertStyle(root, FONT_STYLE_ID, fontFallbackCss);
   }
@@ -262,6 +409,15 @@
   }
 
   async function loadVazirmatnFont() {
+    if (fontLoadedFace || fontFallbackCss) {
+      if (isFeatureActive()) {
+        if (fontLoadedFace && document.fonts && !document.fonts.has(fontLoadedFace)) {
+          try { document.fonts.add(fontLoadedFace); } catch {}
+        }
+        if (fontFallbackCss) upsertStyle(document, FONT_STYLE_ID, fontFallbackCss);
+      }
+      return;
+    }
     for (const url of VAZIR_FONT_URLS) {
       try {
         const buffer = await fetchArrayBuffer(url);
@@ -272,7 +428,8 @@
             display: 'swap',
             unicodeRange: ARABIC_UNICODE_RANGE
           });
-          document.fonts.add(await face.load());
+          fontLoadedFace = await face.load();
+          if (isFeatureActive()) document.fonts.add(fontLoadedFace);
           return;
         } catch {
           // Firefox Xray/sandbox fallback when FontFace cannot cross the userscript boundary.
@@ -291,7 +448,7 @@
               unicode-range: ${ARABIC_UNICODE_RANGE};
             }
           `;
-          upsertStyle(document, FONT_STYLE_ID, fontFallbackCss);
+          if (isFeatureActive()) upsertStyle(document, FONT_STYLE_ID, fontFallbackCss);
           return;
         }
       } catch {}
@@ -323,8 +480,10 @@
     if (!shouldApply) {
       if (hasOverride) el.style.removeProperty('font-family');
       if (el.hasAttribute('data-bidi-fa')) el.removeAttribute('data-bidi-fa');
+      trackedFontEls.delete(el);
       return;
     }
+    trackedFontEls.add(el);
     if (el.isContentEditable && el.getAttribute('data-bidi-fa') !== '1') el.setAttribute('data-bidi-fa', '1');
     if (hasOverride) return;
     const computed = getComputedStyle(el).fontFamily;
@@ -519,6 +678,20 @@
     return true;
   }
 
+  function unwrapMixedLines(el) {
+    const spans = [...el.querySelectorAll(':scope > span[data-bidi-line="1"]')];
+    if (!spans.length) return;
+    const preWs = isPreWhitespace(el);
+    for (const span of spans) {
+      const next = span.nextSibling;
+      const frag = document.createDocumentFragment();
+      while (span.firstChild) frag.appendChild(span.firstChild);
+      const needBreak = next && !(next.nodeType === 1 && next.tagName === 'BR') && next.nodeType !== 8;
+      if (needBreak) frag.appendChild(preWs ? document.createTextNode('\n') : document.createElement('br'));
+      span.replaceWith(frag);
+    }
+  }
+
   function isIntentionallyCentered(el) {
     if (el.getAttribute('align') === 'center' || el.classList?.contains('text-center')) return true;
     if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') return !el.classList?.contains('text-left');
@@ -579,6 +752,7 @@
       } else if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) {
         if (allowSplit && EXPLICIT_ALIGN_TAGS.has(tag) && splitMixedLines(el, targetDir)) {
           styledByScript.add(el);
+          trackedStyledEls.add(el);
           return;
         }
         const hasBreaks = el.querySelector('br') !== null || (el.textContent.includes('\n') && isPreTextHost(el));
@@ -591,18 +765,24 @@
         }
       }
       styledByScript.add(el);
+      trackedStyledEls.add(el);
     } else if (styledByScript.has(el)) {
       clearPreservedInsets(el);
       setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
       styledByScript.delete(el);
+      trackedStyledEls.delete(el);
     }
   }
 
   function safeSetDir(el, targetDir, applyInlineStyles = true, allowSplit = false) {
+    if (!origDirMap.has(el)) {
+      origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
+    }
     const current = el.getAttribute('dir');
     if (targetDir === null) {
       if (current === 'rtl' || current === 'auto') el.removeAttribute('dir');
       if (applyInlineStyles) applyDirectionStyles(el, null, false);
+      trackedStyledEls.add(el);
       return;
     }
     if (current !== targetDir) {
@@ -616,10 +796,12 @@
       }
       el.setAttribute('dir', targetDir);
     }
+    trackedStyledEls.add(el);
     if (applyInlineStyles) applyDirectionStyles(el, targetDir, allowSplit);
   }
 
   function processElement(el, allowSplit = false) {
+    if (!isFeatureActive()) return;
     if (el?.nodeType !== 1 || !el.isConnected || el.hasAttribute('data-bidi-line')) return;
     if (isIgnoredElement(el) || !isActiveElement(el)) return;
 
@@ -635,11 +817,14 @@
       if (tag === 'TEXTAREA' || !NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase())) {
         safeSetDir(el, 'auto', false);
         applyPersianFont(el, isPersianString(el.value));
+        if (IS_AISTUDIO && tag === 'TEXTAREA') aiStudioHooks.onEditSync?.(el);
       }
       return;
     }
     if (tag === 'PRE') {
+      if (!origDirMap.has(el)) origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
       if (el.hasAttribute('dir')) el.removeAttribute('dir');
+      trackedStyledEls.add(el);
       const persian = hasPersianText(el);
       applyPersianFont(el, persian);
       const codeEl = el.querySelector('code');
@@ -680,7 +865,7 @@
   }
 
   function scanSubtree(root, allowSplit = false) {
-    if (!root) return;
+    if (!root || !isFeatureActive()) return;
     const stack = [root];
     while (stack.length) {
       const node = stack.pop();
@@ -696,7 +881,55 @@
     }
   }
 
+  function revertAllBidiAndFonts() {
+    for (const root of observedRoots) {
+      removeStyleById(root, STYLE_ID);
+      removeStyleById(root, FONT_STYLE_ID);
+    }
+    if (fontLoadedFace && document.fonts && document.fonts.has(fontLoadedFace)) {
+      try { document.fonts.delete(fontLoadedFace); } catch {}
+    }
+
+    for (const el of [...trackedStyledEls]) {
+      if (!el?.isConnected) {
+        trackedStyledEls.delete(el);
+        continue;
+      }
+      unwrapMixedLines(el);
+      clearPreservedInsets(el);
+      if (styledByScript.has(el)) {
+        setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
+        styledByScript.delete(el);
+      }
+      if (origDirMap.has(el)) {
+        const orig = origDirMap.get(el);
+        if (orig === null) el.removeAttribute('dir');
+        else el.setAttribute('dir', orig);
+        origDirMap.delete(el);
+      }
+      trackedStyledEls.delete(el);
+    }
+
+    for (const el of [...trackedFontEls]) {
+      if (el?.isConnected) {
+        if (el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME)) {
+          el.style.removeProperty('font-family');
+        }
+        el.removeAttribute('data-bidi-fa');
+      }
+      trackedFontEls.delete(el);
+    }
+    for (const el of document.querySelectorAll('[data-bidi-fa]')) el.removeAttribute('data-bidi-fa');
+    for (const box of document.querySelectorAll('.aistudio-recovery-box')) box.remove();
+    dirtyElements.clear();
+    pendingSettleNodes.clear();
+    pendingSettleFullScan = false;
+    clearTimeout(settleTimer);
+    settleTimer = null;
+  }
+
   function queueWithAncestors(el) {
+    if (!isFeatureActive()) return;
     for (let curr = el, depth = 0; curr?.nodeType === 1 && depth < 10; curr = curr.parentElement, depth++) {
       if (curr.tagName === 'BODY' || curr.tagName === 'HTML') break;
       if (isPerfHiddenSubtree(curr)) return;
@@ -705,11 +938,13 @@
   }
 
   function scheduleSettleScan(full = false, targetNode = null) {
+    if (!isFeatureActive()) return;
     if (full) pendingSettleFullScan = true;
     else if (targetNode?.nodeType === 1 && !isPerfHiddenSubtree(targetNode)) pendingSettleNodes.add(targetNode);
     clearTimeout(settleTimer);
     settleTimer = setTimeout(() => {
       settleTimer = null;
+      if (!isFeatureActive()) return;
       injectRootStyles(document);
       const doFull = pendingSettleFullScan || pendingSettleNodes.size > 25;
       const nodes = [...pendingSettleNodes];
@@ -726,10 +961,14 @@
   }
 
   function scheduleFlush() {
-    if (flushScheduled) return;
+    if (flushScheduled || !isFeatureActive()) return;
     flushScheduled = true;
     const flush = () => {
       flushScheduled = false;
+      if (!isFeatureActive()) {
+        dirtyElements.clear();
+        return;
+      }
       const batch = [...dirtyElements];
       dirtyElements.clear();
       for (const el of batch) processElement(el, false);
@@ -744,17 +983,23 @@
     injectRootStyles(root);
     const isAiDoc = IS_AISTUDIO && root === document;
     const queueAndSettle = (el) => {
-      if (!isActiveElement(el)) return;
+      if (!isFeatureActive() || !isActiveElement(el)) return;
       queueWithAncestors(el);
       scheduleSettleScan(false, el.closest(CHAT_CONTENT_SELECTOR) || el);
     };
 
     const observer = new MutationObserver((mutations) => {
+      if (IS_AISTUDIO && !perfEnabled) {
+        aiStudioHooks.onPerf?.();
+        return;
+      }
       let guardChanged = false;
       let perfChanged = false;
+      let keepaliveChanged = false;
       for (const m of mutations) {
         if (m.type === 'characterData') {
           queueAndSettle(m.target.parentElement);
+          if (isAiDoc) keepaliveChanged = true;
         } else if (m.type === 'attributes') {
           if (m.attributeName === 'dir' || m.attributeName === 'contenteditable') {
             if (isActiveElement(m.target)) {
@@ -763,11 +1008,13 @@
             }
           } else if (isAiDoc) {
             guardChanged = true;
+            keepaliveChanged = true;
           }
         } else if (m.type === 'childList') {
           if (isAiDoc) {
             guardChanged = true;
             perfChanged = true;
+            keepaliveChanged = true;
           }
           queueAndSettle(m.target);
           for (const added of m.addedNodes) {
@@ -781,6 +1028,7 @@
       if (dirtyElements.size) scheduleFlush();
       if (guardChanged) aiStudioHooks.onGuard?.();
       if (perfChanged) aiStudioHooks.onPerf?.();
+      if (keepaliveChanged) aiStudioHooks.onKeepalive?.();
     });
 
     observer.observe(root, {
@@ -912,6 +1160,11 @@
     }
 
     function handleUrlChange(source) {
+      if (!perfEnabled) {
+        lastUrl = location.href;
+        disarm();
+        return;
+      }
       const nextUrl = location.href;
       if (nextUrl === lastUrl) return;
       const prevUrl = lastUrl;
@@ -930,6 +1183,10 @@
 
     function checkAndEnforce() {
       checkScheduled = false;
+      if (!perfEnabled) {
+        disarm();
+        return;
+      }
       handleUrlChange('observer');
       if (!armed) return;
       const info = findRunSettingsPanel();
@@ -940,7 +1197,7 @@
         return;
       }
       if (now - lastAutoCloseAt < CLOSE_RETRY_COOLDOWN_MS) {
-        setTimeout(() => { if (armed) scheduleCheck(); }, CLOSE_RETRY_COOLDOWN_MS);
+        setTimeout(() => { if (armed && perfEnabled) scheduleCheck(); }, CLOSE_RETRY_COOLDOWN_MS);
         return;
       }
       lastAutoCloseAt = now;
@@ -950,27 +1207,31 @@
     }
 
     function scheduleCheck() {
-      if (checkScheduled || !armed) return;
+      if (checkScheduled || !armed || !perfEnabled) return;
       checkScheduled = true;
       Promise.resolve().then(checkAndEnforce);
     }
 
-    for (const method of ['pushState', 'replaceState']) {
-      const orig = history[method];
-      if (typeof orig === 'function') {
-        history[method] = function (...args) {
-          const res = orig.apply(this, args);
-          handleUrlChange(method);
-          return res;
-        };
+    try {
+      const pageHist = pageWin.history;
+      for (const method of ['pushState', 'replaceState']) {
+        const orig = pageHist?.[method];
+        if (typeof orig === 'function') {
+          pageHist[method] = exportFn(function () {
+            const res = orig.apply(pageHist, arguments);
+            if (perfEnabled) handleUrlChange(method);
+            return res;
+          }, pageHist);
+        }
       }
-    }
+    } catch {}
+
     for (const ev of ['popstate', 'hashchange']) {
       window.addEventListener(ev, () => handleUrlChange(ev), true);
     }
 
     document.addEventListener('click', (e) => {
-      if (!e.isTrusted || e.target?.nodeType !== 1) return;
+      if (!perfEnabled || !e.isTrusted || e.target?.nodeType !== 1) return;
       if (isNavigationClickTarget(e.target)) lastNavClickAt = performance.now();
       const info = findRunSettingsPanel();
       const clickedBtn = e.target.closest('button, [role="button"]');
@@ -989,18 +1250,835 @@
     }, true);
 
     aiStudioHooks.onGuard = () => {
+      if (!perfEnabled) {
+        disarm();
+        return;
+      }
       if (location.href !== lastUrl) handleUrlChange('observer');
       if (armed) scheduleCheck();
     };
   }
 
-  function initAiStudioPerf() {
-    const PERF_STORAGE_KEY = 'aistudio_perf_enabled_v1';
+  function initAiStudioBackgroundAndRecovery() {
+    const GRACE_MS = 10000;
+    const SAVE_RETRY_DELAYS = [1500, 3000, 5000];
+
+    let inFlightGenerations = 0;
+    let inFlightSaves = 0;
+    let domGeneratingActive = false;
+    let shieldGraceUntil = 0;
+    let webLockRelease = null;
+    let webLockActive = false;
+
+    let generationSeq = 0;
+    let pendingDingSeq = 0;
+    let userStoppedSeq = 0;
+    let dingCheckTimer = null;
+    let lastHref = location.href;
+
+    let saveRetryCount = 0;
+    let saveRetryTimer = null;
+    let lastSaveSuccessAt = 0;
+    let currentTurnSnapshot = { seq: 0, domThinking: '', domResponse: '', netText: '' };
+
+    // Audio priming & synthesized WAV chime fallback
+    let audioCtx = null;
+    let wavDataUri = null;
+    let dingAudioEl = null;
+
+    function buildChimeWavUri() {
+      if (wavDataUri) return wavDataUri;
+      const sampleRate = 22050;
+      const durationSec = 0.42;
+      const numSamples = Math.floor(sampleRate * durationSec);
+      const buf = new ArrayBuffer(44 + numSamples * 2);
+      const view = new DataView(buf);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + numSamples * 2, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, numSamples * 2, true);
+
+      for (let i = 0; i < numSamples; i++) {
+        const t = i / sampleRate;
+        const note1 = Math.sin(2 * Math.PI * 1046.5 * t) * Math.exp(-t * 14);
+        const note2 = t >= 0.09 ? Math.sin(2 * Math.PI * 1318.5 * (t - 0.09)) * Math.exp(-(t - 0.09) * 11) : 0;
+        const sample = Math.max(-1, Math.min(1, (note1 * 0.45 + note2 * 0.55) * 0.35));
+        view.setInt16(44 + i * 2, Math.round(sample * 32767), true);
+      }
+
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      wavDataUri = `data:audio/wav;base64,${btoa(bin)}`;
+      return wavDataUri;
+    }
+
+    function primeDingAudio() {
+      if (!perfEnabled) return;
+      try {
+        const Ctx = pageWin.AudioContext || pageWin.webkitAudioContext || window.AudioContext || window.webkitAudioContext;
+        if (Ctx && !audioCtx) audioCtx = new Ctx();
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      } catch {}
+      try {
+        if (!dingAudioEl) {
+          dingAudioEl = document.createElement('audio');
+          dingAudioEl.preload = 'auto';
+          dingAudioEl.src = buildChimeWavUri();
+          dingAudioEl.volume = 0.45;
+        }
+        if (dingAudioEl.readyState < 2) dingAudioEl.load();
+      } catch {}
+    }
+
+    function playDingFallbackAudio() {
+      try {
+        if (!dingAudioEl) primeDingAudio();
+        if (!dingAudioEl) return;
+        dingAudioEl.currentTime = 0;
+        const p = dingAudioEl.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch {}
+    }
+
+    function playCompletionDing() {
+      if (!perfEnabled) return;
+      if (!getRealHidden() && getRealHasFocus()) return;
+
+      let playedViaWebAudio = false;
+      try {
+        if (audioCtx) {
+          if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+          if (audioCtx.state === 'running') {
+            const now = audioCtx.currentTime;
+            const playTone = (freq, startOffset, decay) => {
+              const osc = audioCtx.createOscillator();
+              const gain = audioCtx.createGain();
+              osc.type = 'sine';
+              osc.frequency.setValueAtTime(freq, now + startOffset);
+              gain.gain.setValueAtTime(0.0001, now + startOffset);
+              gain.gain.linearRampToValueAtTime(0.16, now + startOffset + 0.012);
+              gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + decay);
+              osc.connect(gain);
+              gain.connect(audioCtx.destination);
+              osc.start(now + startOffset);
+              osc.stop(now + startOffset + decay + 0.02);
+            };
+            playTone(1046.5, 0, 0.22);
+            playTone(1318.5, 0.09, 0.30);
+            playedViaWebAudio = true;
+          }
+        }
+      } catch {}
+
+      if (!playedViaWebAudio) playDingFallbackAudio();
+    }
+
+    // Native visibility / focus descriptors captured before patching
+    const DocProto = pageWin.Document?.prototype;
+    const hiddenDesc = DocProto ? Object.getOwnPropertyDescriptor(DocProto, 'hidden') : null;
+    const visDesc = DocProto ? Object.getOwnPropertyDescriptor(DocProto, 'visibilityState') : null;
+    const origHasFocus = DocProto?.hasFocus;
+
+    function getRealHidden() {
+      try {
+        if (hiddenDesc?.get) return Boolean(hiddenDesc.get.call(pageDoc));
+      } catch {}
+      return Boolean(pageDoc.hidden);
+    }
+
+    function getRealHasFocus() {
+      try {
+        if (origHasFocus) return Boolean(origHasFocus.call(pageDoc));
+      } catch {}
+      return true;
+    }
+
+    function isShieldActive() {
+      if (!perfEnabled) return false;
+      return inFlightGenerations > 0 || inFlightSaves > 0 || domGeneratingActive || performance.now() < shieldGraceUntil;
+    }
+
+    function syncWebLock() {
+      const wantLock = isShieldActive();
+      if (wantLock && !webLockActive) {
+        try {
+          const locks = pageWin.navigator?.locks || navigator.locks;
+          if (locks && typeof locks.request === 'function') {
+            webLockActive = true;
+            locks.request(
+              'aistudio-keepalive-lock',
+              toPageObj({ ifAvailable: true }),
+              exportFn((lock) => {
+                if (!lock || !isShieldActive()) {
+                  webLockActive = false;
+                  return Promise.resolve();
+                }
+                return new (pageWin.Promise || Promise)(exportFn((resolve) => {
+                  webLockRelease = () => {
+                    webLockRelease = null;
+                    webLockActive = false;
+                    resolve();
+                  };
+                }, pageWin));
+              }, pageWin)
+            ).catch(() => { webLockActive = false; });
+          }
+        } catch {
+          webLockActive = false;
+        }
+      } else if (!wantLock && webLockRelease) {
+        webLockRelease();
+      }
+    }
+
+    let graceReleaseTimer = null;
+    function bumpShieldGrace(ms = GRACE_MS) {
+      if (!perfEnabled) return;
+      const until = performance.now() + ms;
+      if (until > shieldGraceUntil) shieldGraceUntil = until;
+      syncWebLock();
+      clearTimeout(graceReleaseTimer);
+      graceReleaseTimer = setTimeout(() => {
+        graceReleaseTimer = null;
+        syncWebLock();
+      }, Math.max(50, shieldGraceUntil - performance.now() + 30));
+    }
+
+    // Install page-world visibility & focus overrides
+    if (DocProto && pageWin.Object?.defineProperty) {
+      try {
+        if (hiddenDesc?.configurable) {
+          const hiddenGetter = exportFn(function () {
+            if (isShieldActive()) return false;
+            return hiddenDesc.get ? hiddenDesc.get.call(this) : false;
+          }, DocProto);
+          pageWin.Object.defineProperty(DocProto, 'hidden', toPageObj({ configurable: true, enumerable: true, get: hiddenGetter }, DocProto, { cloneFunctions: true }));
+        }
+      } catch {}
+
+      try {
+        if (visDesc?.configurable) {
+          const visGetter = exportFn(function () {
+            if (isShieldActive()) return 'visible';
+            return visDesc.get ? visDesc.get.call(this) : 'visible';
+          }, DocProto);
+          pageWin.Object.defineProperty(DocProto, 'visibilityState', toPageObj({ configurable: true, enumerable: true, get: visGetter }, DocProto, { cloneFunctions: true }));
+        }
+      } catch {}
+
+      try {
+        if (typeof origHasFocus === 'function') {
+          DocProto.hasFocus = exportFn(function () {
+            if (isShieldActive()) return true;
+            return origHasFocus.call(this);
+          }, DocProto);
+        }
+      } catch {}
+    }
+
+    const shieldEventHandler = exportFn((e) => {
+      if (!isShieldActive()) return;
+      if (e.type === 'blur' && e.target !== pageWin && e.target !== pageDoc) return;
+      e.stopImmediatePropagation();
+    }, pageWin);
+
+    for (const ev of ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur']) {
+      try { pageWin.addEventListener(ev, shieldEventHandler, true); } catch {}
+      try { pageDoc.addEventListener(ev, shieldEventHandler, true); } catch {}
+    }
+
+    // Stream text extraction for MakerSuiteService/GenerateContent & REST JSON
+    function collectMakerSuiteModelText(node, out) {
+      if (!node || typeof node !== 'object') return;
+      if (!Array.isArray(node)) {
+        if (Array.isArray(node.candidates)) {
+          for (const c of node.candidates) {
+            const parts = c?.content?.parts;
+            if (Array.isArray(parts)) {
+              for (const p of parts) {
+                if (typeof p?.text === 'string' && p.text) out.push(p.text);
+              }
+            }
+          }
+        }
+        return;
+      }
+      if (node.length >= 2 && node[1] === 'model' && Array.isArray(node[0])) {
+        for (const part of node[0]) {
+          if (Array.isArray(part) && part[0] === null && typeof part[1] === 'string' && part[1]) {
+            out.push(part[1]);
+          }
+        }
+        return;
+      }
+      for (const child of node) {
+        if (child && typeof child === 'object') collectMakerSuiteModelText(child, out);
+      }
+    }
+
+    function feedStreamChunk(reqState, textDelta) {
+      if (!textDelta) return;
+      reqState.buf += textDelta;
+
+      if (!reqState.prefixChecked) {
+        const trimmed = reqState.buf.trimStart();
+        if (!trimmed) return;
+        reqState.prefixChecked = true;
+        if (trimmed.startsWith(")]}'")) {
+          const nl = trimmed.indexOf('\n');
+          reqState.buf = nl !== -1 ? trimmed.slice(nl + 1) : '';
+          reqState.scanPos = 0;
+        } else {
+          reqState.buf = trimmed;
+          reqState.scanPos = 0;
+        }
+        const firstChar = reqState.buf.trimStart()[0];
+        reqState.isOuterArray = firstChar === '[';
+      }
+
+      const buf = reqState.buf;
+      let i = reqState.scanPos;
+      for (; i < buf.length; i++) {
+        const ch = buf[i];
+        if (reqState.inString) {
+          if (reqState.escaped) {
+            reqState.escaped = false;
+          } else if (ch === '\\') {
+            reqState.escaped = true;
+          } else if (ch === '"') {
+            reqState.inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          reqState.inString = true;
+          continue;
+        }
+        if (ch === '[' || ch === '{') {
+          reqState.depth += 1;
+          const targetDepth = reqState.isOuterArray ? 2 : 1;
+          if (reqState.depth === targetDepth && reqState.itemStart === -1) {
+            reqState.itemStart = i;
+          }
+        } else if (ch === ']' || ch === '}') {
+          const targetDepth = reqState.isOuterArray ? 2 : 1;
+          if (reqState.depth === targetDepth && reqState.itemStart !== -1) {
+            const rawItem = buf.slice(reqState.itemStart, i + 1);
+            reqState.itemStart = -1;
+            reqState.lastParsedEnd = i + 1;
+            try {
+              const parsed = JSON.parse(rawItem);
+              const extracted = [];
+              collectMakerSuiteModelText(parsed, extracted);
+              if (extracted.length) {
+                const addition = extracted.join('');
+                reqState.netText += addition;
+                if (reqState.seq === currentTurnSnapshot.seq) {
+                  currentTurnSnapshot.netText = reqState.netText;
+                }
+              }
+            } catch {}
+          }
+          reqState.depth = Math.max(0, reqState.depth - 1);
+        }
+      }
+      reqState.scanPos = i;
+
+      if (reqState.itemStart === -1 && reqState.lastParsedEnd > 65536) {
+        reqState.buf = reqState.buf.slice(reqState.lastParsedEnd);
+        reqState.scanPos -= reqState.lastParsedEnd;
+        reqState.lastParsedEnd = 0;
+      }
+    }
+
+    function classifyRequest(urlStr, init) {
+      if (!urlStr) return null;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (/GenerateContent|StreamGenerateContent|RunPrompt/i.test(urlStr)) return 'generate';
+      if (method === 'POST' && /(Create|Update|Save)Prompt/i.test(urlStr)) return 'save';
+      return null;
+    }
+
+    function startNewGenerationTurn() {
+      generationSeq += 1;
+      pendingDingSeq = generationSeq;
+      currentTurnSnapshot = { seq: generationSeq, domThinking: '', domResponse: '', netText: '' };
+      clearTimeout(dingCheckTimer);
+      dingCheckTimer = null;
+      return generationSeq;
+    }
+
+    function beginRequest(kind, url) {
+      let seq = currentTurnSnapshot.seq;
+      if (kind === 'generate') {
+        inFlightGenerations += 1;
+        if (inFlightGenerations === 1) seq = startNewGenerationTurn();
+      } else if (kind === 'save') {
+        inFlightSaves += 1;
+      }
+      bumpShieldGrace(GRACE_MS);
+      return {
+        kind,
+        url,
+        seq,
+        buf: '',
+        scanPos: 0,
+        depth: 0,
+        inString: false,
+        escaped: false,
+        isOuterArray: true,
+        prefixChecked: false,
+        itemStart: -1,
+        lastParsedEnd: 0,
+        netText: '',
+        ended: false
+      };
+    }
+
+    function schedulePostGenerationCheck(seq, hadNetworkError) {
+      clearTimeout(dingCheckTimer);
+      dingCheckTimer = setTimeout(() => {
+        dingCheckTimer = null;
+        if (!perfEnabled) return;
+        const turns = document.querySelectorAll('ms-chat-turn');
+        const lastTurn = turns[turns.length - 1];
+        const hasErrorCard = Boolean(lastTurn && isErrorTurn(lastTurn));
+        if (hasErrorCard) {
+          attachRecoveryCardIfNeeded(lastTurn);
+          pendingDingSeq = 0;
+          return;
+        }
+        if (hadNetworkError || inFlightGenerations > 0 || domGeneratingActive) return;
+        if (pendingDingSeq === seq && userStoppedSeq !== seq) {
+          pendingDingSeq = 0;
+          playCompletionDing();
+        }
+      }, 380);
+    }
+
+    function endRequest(reqState, ok) {
+      if (!reqState || reqState.ended) return;
+      reqState.ended = true;
+      if (reqState.kind === 'generate') {
+        inFlightGenerations = Math.max(0, inFlightGenerations - 1);
+        bumpShieldGrace(GRACE_MS);
+        if (inFlightGenerations === 0) schedulePostGenerationCheck(reqState.seq, !ok);
+      } else if (reqState.kind === 'save') {
+        inFlightSaves = Math.max(0, inFlightSaves - 1);
+        bumpShieldGrace(GRACE_MS);
+        if (ok) {
+          lastSaveSuccessAt = performance.now();
+          saveRetryCount = 0;
+          clearTimeout(saveRetryTimer);
+          saveRetryTimer = null;
+        }
+      }
+    }
+
+    // Hook page-world fetch and XMLHttpRequest
+    const origFetch = pageWin.fetch;
+    if (typeof origFetch === 'function') {
+      pageWin.fetch = exportFn(function (input, init) {
+        if (!perfEnabled) return origFetch.apply(pageWin, arguments);
+        const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+        const kind = classifyRequest(url, init);
+        if (!kind) return origFetch.apply(pageWin, arguments);
+
+        const reqState = beginRequest(kind, url);
+        let origPromise;
+        try {
+          origPromise = origFetch.apply(pageWin, arguments);
+        } catch (syncErr) {
+          endRequest(reqState, false);
+          throw syncErr;
+        }
+
+        return new pageWin.Promise(exportFn((resolve, reject) => {
+          origPromise.then(
+            exportFn((resp) => {
+              if (kind === 'generate' && resp && typeof resp.clone === 'function') {
+                try {
+                  const cloned = resp.clone();
+                  (async () => {
+                    try {
+                      if (cloned.body && typeof cloned.body.getReader === 'function') {
+                        const reader = cloned.body.getReader();
+                        const pageDec = pageWin.TextDecoder ? new pageWin.TextDecoder() : null;
+                        const localDec = new TextDecoder();
+                        while (true) {
+                          const chunk = await reader.read();
+                          if (chunk.done) break;
+                          if (chunk.value) {
+                            let decoded = '';
+                            try {
+                              decoded = pageDec ? pageDec.decode(chunk.value, toPageObj({ stream: true })) : localDec.decode(new Uint8Array(chunk.value), { stream: true });
+                            } catch {
+                              decoded = localDec.decode(new Uint8Array(chunk.value), { stream: true });
+                            }
+                            feedStreamChunk(reqState, decoded);
+                          }
+                        }
+                        try {
+                          const tail = pageDec ? pageDec.decode() : localDec.decode();
+                          if (tail) feedStreamChunk(reqState, tail);
+                        } catch {}
+                      } else if (typeof cloned.text === 'function') {
+                        feedStreamChunk(reqState, await cloned.text());
+                      }
+                      endRequest(reqState, Boolean(resp.ok));
+                    } catch {
+                      endRequest(reqState, false);
+                    }
+                  })();
+                } catch {
+                  endRequest(reqState, Boolean(resp?.ok));
+                }
+              } else {
+                endRequest(reqState, Boolean(resp?.ok));
+              }
+              resolve(resp);
+            }, pageWin),
+            exportFn((err) => {
+              endRequest(reqState, false);
+              reject(err);
+            }, pageWin)
+          );
+        }, pageWin));
+      }, pageWin);
+    }
+
+    const XHRProto = pageWin.XMLHttpRequest?.prototype;
+    if (XHRProto) {
+      const origOpen = XHRProto.open;
+      const origSend = XHRProto.send;
+      const xhrMeta = new WeakMap();
+
+      XHRProto.open = exportFn(function (method, url) {
+        try {
+          if (perfEnabled) {
+            const urlStr = typeof url === 'string' ? url : String(url || '');
+            const kind = classifyRequest(urlStr, { method });
+            if (kind) xhrMeta.set(this, { kind, url: urlStr });
+            else xhrMeta.delete(this);
+          }
+        } catch {}
+        return origOpen.apply(this, arguments);
+      }, XHRProto);
+
+      XHRProto.send = exportFn(function () {
+        let meta = null;
+        try { meta = perfEnabled ? xhrMeta.get(this) : null; } catch {}
+        if (!meta) return origSend.apply(this, arguments);
+
+        const reqState = beginRequest(meta.kind, meta.url);
+        let lastLen = 0;
+        const readProgress = exportFn(() => {
+          try {
+            if (meta.kind !== 'generate') return;
+            const rt = this.responseType;
+            if (rt && rt !== 'text') return;
+            const full = this.responseText || '';
+            if (full.length > lastLen) {
+              const delta = full.slice(lastLen);
+              lastLen = full.length;
+              feedStreamChunk(reqState, delta);
+            }
+          } catch {}
+        }, pageWin);
+
+        const finish = exportFn((ev) => {
+          readProgress();
+          const ok = ev?.type === 'load' && this.status >= 200 && this.status < 300;
+          endRequest(reqState, ok);
+        }, pageWin);
+
+        this.addEventListener('progress', readProgress);
+        this.addEventListener('load', finish);
+        this.addEventListener('error', finish);
+        this.addEventListener('abort', finish);
+        this.addEventListener('timeout', finish);
+        return origSend.apply(this, arguments);
+      }, XHRProto);
+    }
+
+    // Live DOM snapshot, error card detection & inline recovery box
+    function isErrorTurn(turn) {
+      return /\ban internal error has occurred\b/i.test(turn.textContent || '');
+    }
+
+    function extractTurnDomParts(turn) {
+      const thinkParts = [];
+      const respParts = [];
+      const thoughts = turn.querySelectorAll('model-thoughts');
+      for (const t of thoughts) {
+        const txt = (t.innerText || t.textContent || '').trim();
+        if (txt && !/^thinking\.{0,3}$/i.test(txt)) thinkParts.push(txt);
+      }
+      const chunks = turn.querySelectorAll('ms-text-chunk, model-response ms-cmark-node');
+      for (const ch of chunks) {
+        if (ch.closest('model-thoughts, .aistudio-recovery-box, button')) continue;
+        const txt = (ch.innerText || ch.textContent || '').trim();
+        if (txt) respParts.push(txt);
+      }
+      return {
+        thinking: thinkParts.join('\n\n').trim(),
+        response: respParts.join('\n\n').trim()
+      };
+    }
+
+    function buildRecoverySection(labelText, bodyText) {
+      const wrap = document.createElement('div');
+      const label = document.createElement('div');
+      label.className = 'aistudio-recovery-section-label';
+      label.textContent = labelText;
+      const pre = document.createElement('p');
+      pre.className = 'aistudio-recovery-text';
+      pre.setAttribute('dir', 'auto');
+      pre.textContent = bodyText;
+      wrap.append(label, pre);
+      return wrap;
+    }
+
+    function attachRecoveryCardIfNeeded(turn) {
+      if (!perfEnabled || !turn || turn.querySelector('.aistudio-recovery-box')) return;
+      const { domThinking, domResponse, netText } = currentTurnSnapshot;
+      const combinedDom = `${domThinking}\n${domResponse}`.trim();
+      let extraNet = '';
+      if (netText.trim()) {
+        if (!combinedDom) {
+          extraNet = netText.trim();
+        } else if (netText.length > domResponse.length + domThinking.length + 24) {
+          const tailAnchor = (domResponse || domThinking).slice(-40).trim();
+          const idx = tailAnchor ? netText.lastIndexOf(tailAnchor) : -1;
+          extraNet = idx !== -1 ? netText.slice(idx + tailAnchor.length).trim() : '';
+        }
+      }
+      if (!domThinking && !domResponse && !extraNet) return;
+
+      const fullCopyText = [
+        domThinking ? `[Thinking]\n${domThinking}` : '',
+        domResponse ? `[Partial Response]\n${domResponse}` : '',
+        extraNet ? `[Recovered Stream Tail]\n${extraNet}` : ''
+      ].filter(Boolean).join('\n\n');
+
+      const box = document.createElement('div');
+      box.className = 'aistudio-recovery-box aistudio-perf-ignore';
+      box.setAttribute('data-aistudio-recovery', '1');
+      box.setAttribute('data-collapsed', '0');
+
+      const header = document.createElement('div');
+      header.className = 'aistudio-recovery-header';
+      const title = document.createElement('span');
+      title.className = 'aistudio-recovery-title';
+      title.textContent = 'Recovered incomplete output (before disconnect)';
+
+      const actions = document.createElement('span');
+      actions.className = 'aistudio-recovery-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'aistudio-recovery-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        navigator.clipboard?.writeText(fullCopyText).then(() => {
+          copyBtn.textContent = 'Copied';
+          setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = 'Copy'; }, 1500);
+        }).catch(() => {});
+      });
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'aistudio-recovery-btn';
+      toggleBtn.textContent = 'Collapse';
+
+      const toggleExpand = () => {
+        const collapsed = box.getAttribute('data-collapsed') === '1';
+        box.setAttribute('data-collapsed', collapsed ? '0' : '1');
+        toggleBtn.textContent = collapsed ? 'Collapse' : 'Expand';
+      };
+      toggleBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleExpand();
+      });
+      header.addEventListener('click', toggleExpand);
+
+      actions.append(copyBtn, toggleBtn);
+      header.append(title, actions);
+
+      const body = document.createElement('div');
+      body.className = 'aistudio-recovery-body';
+      if (domThinking) body.append(buildRecoverySection('Thinking (partial)', domThinking));
+      if (domResponse) body.append(buildRecoverySection('Response (partial)', domResponse));
+      if (extraNet) body.append(buildRecoverySection(domThinking || domResponse ? 'Stream tail' : 'Recovered stream text', extraNet));
+
+      box.append(header, body);
+      turn.append(box);
+    }
+
+    // "Prompt failed to save." guarded retry (max 3 attempts)
+    function findFailedSaveRetryButton() {
+      const candidates = document.querySelectorAll('.cdk-overlay-container [role="status"], .cdk-overlay-container [role="alert"], .cdk-overlay-container mat-snack-bar-container, [role="alert"], [role="status"]');
+      for (const el of candidates) {
+        const text = (el.textContent || '').toLowerCase();
+        if (!text.includes('failed to save')) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        for (const btn of el.querySelectorAll('button, [role="button"]')) {
+          if (/\bretry\b/i.test(getAccessibleLabel(btn, true)) && getVisibleButtonRect(btn)) {
+            return btn;
+          }
+        }
+      }
+      // Fallback scan for custom banner outside aria roles
+      for (const btn of document.querySelectorAll('button, [role="button"]')) {
+        if (!/^\s*retry\s*$/i.test(btn.textContent || '')) continue;
+        if (!getVisibleButtonRect(btn)) continue;
+        const container = btn.parentElement?.parentElement || btn.parentElement;
+        if (container && /prompt\s+failed\s+to\s+save/i.test(container.textContent || '')) {
+          return btn;
+        }
+      }
+      return null;
+    }
+
+    function scheduleSaveRetryCheck() {
+      if (!perfEnabled) return;
+      if (saveRetryTimer) return;
+      const retryBtn = findFailedSaveRetryButton();
+      if (!retryBtn) {
+        if (saveRetryCount > 0 && performance.now() - lastSaveSuccessAt < 6000) saveRetryCount = 0;
+        return;
+      }
+      if (saveRetryCount >= SAVE_RETRY_DELAYS.length) return;
+      if (navigator.onLine === false) return;
+
+      const delay = SAVE_RETRY_DELAYS[saveRetryCount];
+      saveRetryTimer = setTimeout(() => {
+        saveRetryTimer = null;
+        if (!perfEnabled || navigator.onLine === false) return;
+        const btn = findFailedSaveRetryButton();
+        if (!btn || saveRetryCount >= SAVE_RETRY_DELAYS.length) return;
+        saveRetryCount += 1;
+        bumpShieldGrace(GRACE_MS);
+        btn.click();
+      }, delay);
+    }
+
+    window.addEventListener('online', () => {
+      if (perfEnabled) scheduleSaveRetryCheck();
+    }, true);
+
+    function checkDomGenerationAndErrors() {
+      if (!perfEnabled) return;
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        pendingDingSeq = 0;
+        userStoppedSeq = 0;
+        saveRetryCount = 0;
+        clearTimeout(saveRetryTimer);
+        saveRetryTimer = null;
+        clearTimeout(dingCheckTimer);
+        dingCheckTimer = null;
+      }
+
+      const stopBtn = document.querySelector('ms-run-button button.stoppable, ms-run-button button[aria-label*="Stop" i]');
+      const isDomRunning = Boolean(stopBtn && getVisibleButtonRect(stopBtn));
+      if (isDomRunning && !domGeneratingActive) {
+        domGeneratingActive = true;
+        if (inFlightGenerations === 0) startNewGenerationTurn();
+        bumpShieldGrace(GRACE_MS);
+      } else if (!isDomRunning && domGeneratingActive) {
+        domGeneratingActive = false;
+        bumpShieldGrace(GRACE_MS);
+        if (inFlightGenerations === 0) schedulePostGenerationCheck(currentTurnSnapshot.seq, false);
+      }
+
+      const turns = document.querySelectorAll('ms-chat-turn');
+      const lastTurn = turns[turns.length - 1];
+      if (lastTurn) {
+        if (isErrorTurn(lastTurn)) {
+          attachRecoveryCardIfNeeded(lastTurn);
+          if (pendingDingSeq === currentTurnSnapshot.seq) pendingDingSeq = 0;
+        } else if (inFlightGenerations > 0 || domGeneratingActive) {
+          const { thinking, response } = extractTurnDomParts(lastTurn);
+          if (thinking.length >= currentTurnSnapshot.domThinking.length) currentTurnSnapshot.domThinking = thinking;
+          if (response.length >= currentTurnSnapshot.domResponse.length) currentTurnSnapshot.domResponse = response;
+        }
+      }
+
+      scheduleSaveRetryCheck();
+    }
+
+    // Prime audio & shield on Run/Send user gestures
+    document.addEventListener('click', (e) => {
+      if (!perfEnabled || !e.isTrusted || e.target?.nodeType !== 1) return;
+      const btn = e.target.closest('button, [role="button"]');
+      if (!btn) return;
+      const inRun = Boolean(btn.closest('ms-run-button, ms-prompt-box, ms-prompt-input-wrapper'));
+      const label = getAccessibleLabel(btn, true);
+      if (btn.classList.contains('stoppable') || /\bstop\b/.test(label)) {
+        userStoppedSeq = currentTurnSnapshot.seq;
+        pendingDingSeq = 0;
+        return;
+      }
+      if (inRun || /\b(run|send)\b/.test(label)) {
+        primeDingAudio();
+        bumpShieldGrace(GRACE_MS);
+      }
+      if (/\bretry\b/.test(label)) {
+        saveRetryCount = 0;
+        clearTimeout(saveRetryTimer);
+        saveRetryTimer = null;
+        bumpShieldGrace(GRACE_MS);
+      }
+    }, true);
+
+    document.addEventListener('keydown', (e) => {
+      if (!perfEnabled || !e.isTrusted) return;
+      if (e.key === 'Enter' && !e.shiftKey && e.target?.tagName === 'TEXTAREA' && e.target.closest(PROMPT_COMPOSER_SELECTOR)) {
+        primeDingAudio();
+        bumpShieldGrace(GRACE_MS);
+      }
+    }, true);
+
+    aiStudioHooks.onKeepalive = checkDomGenerationAndErrors;
+
+    return {
+      onDisable() {
+        clearTimeout(saveRetryTimer);
+        saveRetryTimer = null;
+        clearTimeout(dingCheckTimer);
+        dingCheckTimer = null;
+        clearTimeout(graceReleaseTimer);
+        graceReleaseTimer = null;
+        shieldGraceUntil = 0;
+        pendingDingSeq = 0;
+        saveRetryCount = 0;
+        syncWebLock();
+      }
+    };
+  }
+
+  function initAiStudioPerf(keepaliveCtrl) {
     const VISIBLE_TURNS_LIMIT = 6;
     const SIDEBAR_BOOT_WINDOW_MS = 10000;
-
-    let perfEnabled = true;
-    try { if (localStorage.getItem(PERF_STORAGE_KEY) === '0') perfEnabled = false; } catch {}
 
     let showAllTurns = false;
     let sidebarHandled = false;
@@ -1014,7 +2092,52 @@
     let perfBtn = null;
     let turnsBtn = null;
 
+    const isTurnEditorTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest('ms-chat-turn') && !el.closest(PROMPT_COMPOSER_SELECTOR);
+
+    function syncTurnEditorTextarea(ta) {
+      if (!perfEnabled || !isTurnEditorTextarea(ta) || !ta.isConnected) return;
+      if (!origEditorStyles.has(ta)) {
+        origEditorStyles.set(ta, {
+          height: ta.style.getPropertyValue('height'),
+          heightPrio: ta.style.getPropertyPriority('height'),
+          maxHeight: ta.style.getPropertyValue('max-height'),
+          maxHeightPrio: ta.style.getPropertyPriority('max-height'),
+          overflowY: ta.style.getPropertyValue('overflow-y'),
+          overflowYPrio: ta.style.getPropertyPriority('overflow-y')
+        });
+      }
+      ta.style.setProperty('max-height', 'none', 'important');
+      ta.style.setProperty('overflow-y', 'hidden', 'important');
+      ta.style.setProperty('height', 'auto', 'important');
+      const needed = Math.max(ta.scrollHeight + 8, 48);
+      ta.style.setProperty('height', `${needed}px`, 'important');
+      if (ta.scrollTop !== 0) ta.scrollTop = 0;
+    }
+
+    function syncAllTurnEditors() {
+      if (!perfEnabled) return;
+      for (const ta of document.querySelectorAll('ms-chat-turn textarea')) {
+        syncTurnEditorTextarea(ta);
+      }
+    }
+
+    function revertAllTurnEditors() {
+      for (const [ta, orig] of [...origEditorStyles.entries()]) {
+        if (ta?.isConnected) {
+          const restore = (prop, val, prio) => {
+            if (val) ta.style.setProperty(prop, val, prio || '');
+            else ta.style.removeProperty(prop);
+          };
+          restore('height', orig.height, orig.heightPrio);
+          restore('max-height', orig.maxHeight, orig.maxHeightPrio);
+          restore('overflow-y', orig.overflowY, orig.overflowYPrio);
+        }
+        origEditorStyles.delete(ta);
+      }
+    }
+
     function resetPromptHeightIfEmpty() {
+      if (!perfEnabled) return;
       for (const el of document.querySelectorAll('ms-prompt-box textarea, ms-prompt-input-wrapper textarea, textarea[formcontrolname="promptText"]')) {
         if (el.value !== '') continue;
         const h = parseFloat(el.style.height);
@@ -1024,6 +2147,7 @@
     }
 
     function schedulePromptHeightReset() {
+      if (!perfEnabled) return;
       requestAnimationFrame(resetPromptHeightIfEmpty);
       clearTimeout(heightResetTimer);
       heightResetTimer = setTimeout(() => {
@@ -1034,8 +2158,12 @@
 
     function applyPerfFlag() {
       if (!document.documentElement) return;
-      if (perfEnabled) document.documentElement.setAttribute('data-aistudio-perf', '1');
-      else document.documentElement.removeAttribute('data-aistudio-perf');
+      if (perfEnabled) {
+        document.documentElement.setAttribute('data-aistudio-perf', '1');
+        upsertStyle(document, PERF_STYLE_ID, PERF_CSS_RULES);
+      } else {
+        document.documentElement.removeAttribute('data-aistudio-perf');
+      }
       if (perfBtn) {
         perfBtn.textContent = perfEnabled ? 'Perf: ON' : 'Perf: OFF';
         perfBtn.setAttribute('data-active', perfEnabled ? '1' : '0');
@@ -1090,7 +2218,7 @@
       virtualizeScheduled = false;
       const turns = document.querySelectorAll('ms-chat-turn');
       const total = turns.length;
-      if (total !== lastTurnCount) {
+      if (perfEnabled && total !== lastTurnCount) {
         lastTurnCount = total;
         schedulePromptHeightReset();
       }
@@ -1103,7 +2231,7 @@
           if (!isHidden) turn.setAttribute('data-aistudio-perf-hidden', '1');
         } else if (isHidden) {
           turn.removeAttribute('data-aistudio-perf-hidden');
-          scanSubtree(turn, true);
+          if (perfEnabled) scanSubtree(turn, true);
         }
       });
       if (turnsBtn) {
@@ -1118,6 +2246,7 @@
         turnsBtn.disabled = disabled;
         turnsBtn.setAttribute('data-active', active);
       }
+      if (perfEnabled) syncAllTurnEditors();
     }
 
     function scheduleTurnVirtualization() {
@@ -1126,20 +2255,37 @@
       requestAnimationFrame(updateTurnVirtualization);
     }
 
+    function setPerfEnabled(nextState) {
+      perfEnabled = Boolean(nextState);
+      try { localStorage.setItem(PERF_STORAGE_KEY, perfEnabled ? '1' : '0'); } catch {}
+      applyPerfFlag();
+      if (perfEnabled) {
+        loadVazirmatnFont();
+        for (const root of observedRoots) injectRootStyles(root);
+        scanSubtree(document.documentElement, true);
+        syncAllTurnEditors();
+        aiStudioHooks.onKeepalive?.();
+        aiStudioHooks.onGuard?.();
+      } else {
+        clearTimeout(heightResetTimer);
+        heightResetTimer = null;
+        keepaliveCtrl?.onDisable();
+        revertAllTurnEditors();
+        revertAllBidiAndFonts();
+      }
+      scheduleTurnVirtualization();
+    }
+
     function ensureFloatingPill() {
       if (!document.body || pillEl?.isConnected) return;
+      upsertStyle(document, PERF_STYLE_ID, PERF_CSS_RULES);
       const makeBtn = (onClick) => {
         const btn = Object.assign(document.createElement('button'), { type: 'button' });
         btn.addEventListener('click', onClick);
         return btn;
       };
       pillEl = Object.assign(document.createElement('div'), { id: PERF_PILL_ID, className: 'aistudio-perf-ignore' });
-      perfBtn = makeBtn(() => {
-        perfEnabled = !perfEnabled;
-        try { localStorage.setItem(PERF_STORAGE_KEY, perfEnabled ? '1' : '0'); } catch {}
-        applyPerfFlag();
-        scheduleTurnVirtualization();
-      });
+      perfBtn = makeBtn(() => setPerfEnabled(!perfEnabled));
       turnsBtn = makeBtn(() => {
         showAllTurns = !showAllTurns;
         scheduleTurnVirtualization();
@@ -1150,10 +2296,11 @@
       scheduleTurnVirtualization();
     }
 
-    function installScrollGuards() {
+    function installScrollAndEditorGuards() {
       const scrollKeys = wordSet('PageUp PageDown Home End ArrowUp ArrowDown');
-      const isPromptTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest('ms-prompt-box, ms-prompt-input-wrapper');
+      const isPromptTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest(PROMPT_COMPOSER_SELECTOR);
       const markUserScroll = (e) => {
+        if (!perfEnabled) return;
         const t = e.target;
         if (e.type === 'keydown' && (!scrollKeys.has(e.key) || t?.tagName === 'TEXTAREA' || t?.tagName === 'INPUT' || t?.isContentEditable)) return;
         lastUserScrollAt = performance.now();
@@ -1163,54 +2310,73 @@
       }
       document.addEventListener('wheel', (e) => {
         const t = e.target;
-        if (perfEnabled && t?.nodeType === 1 && t.tagName === 'TEXTAREA' && t.closest('ms-prompt-input-wrapper, ms-autosize-textarea') && t.scrollHeight > t.clientHeight) {
+        if (perfEnabled && t?.nodeType === 1 && t.tagName === 'TEXTAREA' && t.closest('ms-prompt-input-wrapper, ms-autosize-textarea') && !t.closest('ms-chat-turn') && t.scrollHeight > t.clientHeight) {
           e.stopPropagation();
         }
       }, { capture: true, passive: true });
       document.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey && isPromptTextarea(e.target)) schedulePromptHeightReset();
+        if (perfEnabled && e.key === 'Enter' && !e.shiftKey && isPromptTextarea(e.target)) schedulePromptHeightReset();
       }, true);
       document.addEventListener('click', (e) => {
-        if (e.target?.nodeType === 1 && e.target.closest('ms-prompt-box button, ms-prompt-input-wrapper button, ms-run-button button')) {
+        if (perfEnabled && e.target?.nodeType === 1 && e.target.closest('ms-prompt-box button, ms-prompt-input-wrapper button, ms-run-button button')) {
           schedulePromptHeightReset();
         }
+        if (perfEnabled && e.target?.nodeType === 1 && e.target.closest('ms-chat-turn')) {
+          requestAnimationFrame(syncAllTurnEditors);
+        }
+      }, true);
+      document.addEventListener('focusin', (e) => {
+        if (perfEnabled && isTurnEditorTextarea(e.target)) syncTurnEditorTextarea(e.target);
       }, true);
       document.addEventListener('input', (e) => {
+        if (!perfEnabled) return;
         if (e.target?.value === '' && isPromptTextarea(e.target)) schedulePromptHeightReset();
+        else if (isTurnEditorTextarea(e.target)) syncTurnEditorTextarea(e.target);
       }, true);
+      window.addEventListener('resize', () => {
+        if (perfEnabled) requestAnimationFrame(syncAllTurnEditors);
+      }, { passive: true });
 
-      const origScrollIntoView = Element.prototype.scrollIntoView;
+      const ElProto = pageWin.Element?.prototype;
+      const origScrollIntoView = ElProto?.scrollIntoView;
       if (typeof origScrollIntoView === 'function') {
-        Element.prototype.scrollIntoView = function (...args) {
+        ElProto.scrollIntoView = exportFn(function () {
           if (
             perfEnabled &&
             performance.now() - lastUserScrollAt < 1200 &&
             this instanceof Element &&
+            !this.matches('textarea, [contenteditable]') &&
+            !this.closest('ms-chat-turn')?.querySelector('textarea:focus') &&
             this.closest('ms-chat-turn, ms-autoscroll-container, .chat-session-content') &&
             !this.closest('.cdk-overlay-container, ms-navbar')
           ) {
             return;
           }
-          return origScrollIntoView.apply(this, args);
-        };
+          return origScrollIntoView.apply(this, arguments);
+        }, ElProto);
       }
     }
 
     function syncPerfUi() {
       upsertStyle(document, PERF_STYLE_ID, PERF_CSS_RULES);
       ensureFloatingPill();
-      tryAutoCollapseSidebar();
+      if (perfEnabled) tryAutoCollapseSidebar();
       scheduleTurnVirtualization();
     }
 
     function startPerfUi() {
       applyPerfFlag();
       syncPerfUi();
+      if (perfEnabled) syncAllTurnEditors();
     }
+
+    aiStudioHooks.onEditSync = (el) => {
+      if (perfEnabled && isTurnEditorTextarea(el)) syncTurnEditorTextarea(el);
+    };
 
     upsertStyle(document, PERF_STYLE_ID, PERF_CSS_RULES);
     applyPerfFlag();
-    installScrollGuards();
+    installScrollAndEditorGuards();
     if (document.body) startPerfUi();
     else document.addEventListener('DOMContentLoaded', startPerfUi, { once: true });
 
@@ -1225,17 +2391,21 @@
 
   function init() {
     if (!document.documentElement) return;
-    loadVazirmatnFont();
-    observeRoot(document);
-    scanSubtree(document.documentElement, true);
+    if (isFeatureActive()) loadVazirmatnFont();
+    let keepaliveCtrl = null;
     if (IS_AISTUDIO) {
+      keepaliveCtrl = initAiStudioBackgroundAndRecovery();
       initRunSettingsGuard();
-      initAiStudioPerf();
+      initAiStudioPerf(keepaliveCtrl);
     }
+    observeRoot(document);
+    if (isFeatureActive()) scanSubtree(document.documentElement, true);
+
     document.addEventListener('change', (e) => {
-      if (e.target?.tagName === 'SELECT') processElement(e.target, false);
+      if (isFeatureActive() && e.target?.tagName === 'SELECT') processElement(e.target, false);
     }, true);
     document.addEventListener('input', (e) => {
+      if (!isFeatureActive()) return;
       let target = e.target;
       if (target?.nodeType !== 1) return;
       if (target.isContentEditable) {
