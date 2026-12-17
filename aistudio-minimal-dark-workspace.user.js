@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.1.0
+// @version      1.2.0
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -41,10 +41,15 @@
   const SCOPE_ATTR = 'data-ais-active';
   const BOOT_ATTR = 'data-ais-booting';
   const REVEAL_ATTR = 'data-ais-reveal';
+  const SYS_SYNC_ATTR = 'data-ais-syncing-sys';
+  const NATIVE_NAV_ATTR = 'data-ais-native-navbar';
+  const NATIVE_TOOLBAR_ATTR = 'data-ais-native-toolbar';
+  const ZERO_STATE_ATTR = 'data-ais-zero-state';
   const UI_IGNORE_CLASS = 'ais-ui-ignore';
   const ACCOUNT_SLOTS = [0, 1, 2, 3, 4, 5];
 
   const wordSet = (str) => new Set(str.split(' '));
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   const SCOPED_ROUTE_RE = /^\/(?:u\/[0-5]\/)?(?:prompts(?:\/.*)?|library(?:\/.*)?)$/i;
   const NEW_CHAT_ROUTE_RE = /^\/(?:u\/[0-5]\/)?prompts\/new_chat(?:\/.*)?$/i;
@@ -110,6 +115,11 @@
     accounts: loadAccountsState(),
     prefs: loadPrefsState(),
     defaultSystemPrompt: String(gmGet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, '') || ''),
+    sessionSystemPrompt: null,
+    sysDraftHref: '',
+    sysSyncRunning: false,
+    sysSyncPending: null,
+    sysSyncDebounceTimer: null,
     settingsOpen: false,
     labelEditorOpen: false,
     resetConfirmArmed: false,
@@ -118,16 +128,18 @@
     newChatTimer: null,
     lastRunSettingsClickTs: 0,
     revealTimer: null,
-    rawModeTimer: null,
+    moreMenuTimer: null,
+    moreMenuBusy: false,
     accountCaptureDoneForHref: '',
     syncScheduled: false,
     syncRafId: null,
-    rawModeBusy: false,
     userExpandedThoughts: new WeakSet(),
     autoCollapsedThoughts: new WeakSet(),
     modifiedCopyBtns: new Map(),
     hiddenActionBtns: new Map(),
     nativeRefs: {
+      navbarEl: null,
+      toolbarEl: null,
       modelBtn: null,
       saveBtn: null,
       shareBtn: null,
@@ -188,9 +200,15 @@
 
     html[${SCOPE_ATTR}="1"] :is(
       ms-navbar,
+      ms-navbar-v2,
+      ms-left-nav,
+      ms-navigation-drawer,
+      [${NATIVE_NAV_ATTR}="1"],
       ms-header-root,
+      ms-header,
       mat-sidenav,
       .mat-drawer,
+      .mat-drawer-backdrop,
       ms-incognito-mode-indicator,
       ms-temporary-chat,
       ms-compare-button,
@@ -199,11 +217,20 @@
       ms-prompt-carousel,
       ms-model-showcase,
       ms-zero-state-showcase,
+      ms-zero-state,
+      ms-starter-prompts,
+      ms-code-assist-suggestion-cards,
+      ms-app-gallery-promo,
+      ms-gallery-showcase-with-promos,
+      ms-landing-page,
+      [${ZERO_STATE_ATTR}="1"],
       ms-promo-banner,
       ms-api-key-banner,
       ms-paid-api-key,
+      ms-paid-api-key-button,
       ms-get-code-button,
       ms-history-drawer,
+      .upgrade-card-wrapper,
       .mat-ripple-element,
       .mdc-button__ripple,
       .mdc-icon-button__ripple
@@ -211,10 +238,30 @@
       display: none !important;
     }
 
-    html[${SCOPE_ATTR}="1"] ms-toolbar {
+    html[${SCOPE_ATTR}="1"] :is(
+      mat-sidenav-content,
+      .mat-drawer-content,
+      .mat-sidenav-content,
+      .layout-wrapper[role="main"]
+    ) {
+      margin-left: 0 !important;
+      margin-inline-start: 0 !important;
+      padding-left: 0 !important;
+      width: 100% !important;
+      max-width: 100% !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-toolbar,
+      ms-playground-toolbar,
+      ms-prompt-toolbar,
+      ms-prompt-header,
+      [${NATIVE_TOOLBAR_ATTR}="1"]
+    ) {
       visibility: hidden !important;
       height: 0 !important;
       min-height: 0 !important;
+      max-height: 0 !important;
       overflow: hidden !important;
       pointer-events: none !important;
       margin: 0 !important;
@@ -233,6 +280,19 @@
       pointer-events: none !important;
       z-index: 5 !important;
       overflow-y: auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${SYS_SYNC_ATTR}="1"] :is(
+      .cdk-overlay-container,
+      ms-right-side-panel,
+      ms-run-settings,
+      ms-prompt-run-settings,
+      ms-system-instructions,
+      ms-system-instructions-panel
+    ) {
+      visibility: hidden !important;
+      pointer-events: none !important;
+      opacity: 0 !important;
     }
 
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
@@ -265,11 +325,55 @@
       display: none !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(ms-app, ms-prompt-switcher, ms-chat-session, ms-autoscroll-container) {
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-app,
+      ms-app > div,
+      ms-prompt-switcher,
+      ms-prompt-renderer,
+      ms-chunk-editor,
+      ms-chat-session,
+      ms-autoscroll-container,
+      ms-chat-bottom-overlay,
+      ms-chat-session footer,
+      .chat-bottom-overlay,
+      .prompt-box-container
+    ) {
       background: var(--ais-bg) !important;
+      background-color: var(--ais-bg) !important;
+      background-image: none !important;
+      mask-image: none !important;
+      -webkit-mask-image: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-session,
+      ms-autoscroll-container,
+      ms-prompt-switcher,
+      ms-chat-bottom-overlay
+    )::before,
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-session,
+      ms-autoscroll-container,
+      ms-prompt-switcher,
+      ms-chat-bottom-overlay
+    )::after {
+      background: transparent !important;
+      background-color: transparent !important;
+      background-image: none !important;
+      mask-image: none !important;
+      -webkit-mask-image: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-app, ms-prompt-switcher, ms-chat-session, ms-autoscroll-container) {
       width: 100% !important;
       max-width: 100% !important;
       margin: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-bottom-overlay > :not(ms-prompt-box):not(:has(ms-prompt-box)) {
+      background: var(--ais-bg) !important;
+      background-color: var(--ais-bg) !important;
+      background-image: none !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(.chat-session-content, ms-prompt-box, .prompt-box-container) {
@@ -279,9 +383,16 @@
       box-sizing: border-box !important;
     }
 
+    html[${SCOPE_ATTR}="1"] ms-prompt-box {
+      background: var(--ais-bg) !important;
+      background-image: none !important;
+    }
+
     html[${SCOPE_ATTR}="1"] ms-prompt-input-wrapper,
     html[${SCOPE_ATTR}="1"] ms-prompt-box > div {
       background: var(--ais-surface) !important;
+      background-color: var(--ais-surface) !important;
+      background-image: none !important;
       border: 1px solid var(--ais-border) !important;
       border-radius: 12px !important;
     }
@@ -669,6 +780,7 @@
     'cdk-visually-hidden', 'sr-only', 'ql-clipboard', UI_IGNORE_CLASS
   ];
   const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
+  const ICON_ONLY_SELECTOR = 'mat-icon, svg, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp';
   const INLINE_CODE_TAGS = wordSet('CODE KBD SAMP VAR');
   const BLOCK_BOUNDARY_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE PRE TABLE THEAD TBODY TFOOT TR TD TH CAPTION DIV SECTION ARTICLE ASIDE HEADER FOOTER NAV MAIN DL DT DD FIGURE FIGCAPTION DETAILS SUMMARY HR FORM FIELDSET');
   const BLOCK_DESCENDANT_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, pre, table, div, section, article, aside, header, footer, nav, main, form, fieldset';
@@ -1404,13 +1516,67 @@
       el.getAttribute('aria-label') || '',
       el.getAttribute('title') || '',
       el.getAttribute('mattooltip') || '',
+      el.getAttribute('iconname') || '',
+      el.getAttribute('data-test-id') || '',
       el.textContent || ''
     ].join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function getNonIconText(el) {
+    if (!el) return '';
+    const chunks = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (p && p.closest(ICON_ONLY_SELECTOR)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let curr;
+    while ((curr = walker.nextNode())) {
+      chunks.push(curr.nodeValue.replace(/\s+/g, ' ').trim());
+    }
+    return chunks.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function extractModelDisplayName(btn) {
+    if (!btn) return '';
+    const chunks = [];
+    const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const txt = node.nodeValue ? node.nodeValue.replace(/\s+/g, ' ').trim() : '';
+        if (!txt) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (p && p.closest(ICON_ONLY_SELECTOR)) return NodeFilter.FILTER_REJECT;
+        if (/^(?:arrow_drop_down|keyboard_arrow_down|expand_more|unfold_more|chevron_right|▾|▼)$/i.test(txt)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let curr;
+    while ((curr = walker.nextNode())) {
+      chunks.push(curr.nodeValue.replace(/\s+/g, ' ').trim());
+    }
+    if (!chunks.length) return '';
+
+    const isSlug = (s) => /^(?:models\/)?(?:gemini|gemma|learnlm|imagen|veo|lyria)-[a-z0-9._-]+$/i.test(s) || /^[a-z0-9]+(?:-[a-z0-9.]+){2,}$/.test(s);
+    const hasHumanTitle = chunks.some((c) => !isSlug(c) && !/^(?:new|preview|experimental|beta)$/i.test(c));
+    const filtered = hasHumanTitle ? chunks.filter((c) => !isSlug(c)) : chunks;
+    return (filtered.length ? filtered[0] : chunks[0]).replace(/\s+/g, ' ').trim();
   }
 
   function isElementUsable(el) {
     if (!el || !el.isConnected) return false;
     return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  }
+
+  function isExcludedNativeShellCandidate(el) {
+    if (!el || el.nodeType !== 1) return true;
+    return Boolean(el.closest(
+      `#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper, ms-library, ms-library-table, .cdk-overlay-container, ms-run-settings, ms-prompt-run-settings, ms-right-side-panel`
+    ));
   }
 
   function setNativeInputValue(el, value) {
@@ -1491,8 +1657,8 @@
 
     const toggleBtn =
       document.querySelector('button[aria-label="Toggle run settings panel"], button[aria-label*="run settings" i]') ||
-      [...document.querySelectorAll('ms-toolbar button, ms-header-root button, button')].find((b) => {
-        if (b.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`)) return false;
+      [...document.querySelectorAll('ms-toolbar button, ms-playground-toolbar button, ms-header-root button, button')].find((b) => {
+        if (b.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box`)) return false;
         const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
         return icon === 'tune';
       });
@@ -1507,44 +1673,338 @@
   function getThinkingDisplayText(ctrl) {
     if (!ctrl) return '';
     const valueNode = ctrl.querySelector('.mat-mdc-select-value-text, .mat-mdc-select-min-line, [class*="select-value"]');
-    const raw = valueNode ? valueNode.textContent : ctrl.textContent;
+    const raw = valueNode ? getNonIconText(valueNode) : getNonIconText(ctrl);
     return (raw || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function detectNativeLeftNavbar() {
+    if (state.nativeRefs.navbarEl?.isConnected) return state.nativeRefs.navbarEl;
+    const direct = document.querySelector('ms-navbar, ms-navbar-v2, ms-left-nav, ms-navigation-drawer, mat-sidenav, .mat-drawer');
+    if (direct && !isExcludedNativeShellCandidate(direct)) {
+      direct.setAttribute(NATIVE_NAV_ATTR, '1');
+      state.nativeRefs.navbarEl = direct;
+      return direct;
+    }
+
+    const candidates = document.querySelectorAll('nav, aside, [role="navigation"], ms-app [class*="nav" i], ms-app [class*="sidebar" i], ms-app [class*="drawer" i]');
+    for (const elNode of candidates) {
+      if (isExcludedNativeShellCandidate(elNode)) continue;
+      if (elNode.querySelector('ms-chat-session, ms-prompt-switcher, ms-chat-turn, ms-prompt-box, ms-library, [role="main"]')) continue;
+      const text = (elNode.textContent || '').replace(/\s+/g, ' ');
+      const hasHallmarks =
+        /\bPlayground\b/i.test(text) &&
+        (/\bHistory\b/i.test(text) || /\bGallery\b/i.test(text) || /\bMy apps\b/i.test(text) || /\bGoogle AI Studio\b/i.test(text));
+      if (!hasHallmarks) continue;
+
+      let target = elNode;
+      while (
+        target.parentElement &&
+        target.parentElement !== document.body &&
+        !target.parentElement.matches('ms-app') &&
+        !target.parentElement.querySelector('ms-chat-session, ms-prompt-switcher, ms-chat-turn, ms-prompt-box, ms-library, [role="main"]')
+      ) {
+        const pRect = target.parentElement.getBoundingClientRect();
+        if (pRect.width > 420 && pRect.width > window.innerWidth * 0.45) break;
+        target = target.parentElement;
+      }
+      target.setAttribute(NATIVE_NAV_ATTR, '1');
+      state.nativeRefs.navbarEl = target;
+      return target;
+    }
+    return null;
+  }
+
+  function detectNativePromptToolbar() {
+    if (state.nativeRefs.toolbarEl?.isConnected) return state.nativeRefs.toolbarEl;
+    const direct = document.querySelector('ms-toolbar, ms-playground-toolbar, ms-prompt-toolbar, ms-prompt-header');
+    if (direct && !isExcludedNativeShellCandidate(direct)) {
+      direct.setAttribute(NATIVE_TOOLBAR_ATTR, '1');
+      state.nativeRefs.toolbarEl = direct;
+      return direct;
+    }
+
+    const roots = document.querySelectorAll(
+      'ms-prompt-switcher header, ms-prompt-renderer header, ms-chunk-editor header, ms-chat-session header, ' +
+      'ms-prompt-switcher [role="banner"], ms-prompt-switcher [class*="toolbar" i], ms-prompt-switcher [class*="header" i], ' +
+      'ms-chunk-editor [class*="toolbar" i], ms-chunk-editor [class*="header" i], ms-chat-session [class*="toolbar" i]'
+    );
+    let best = null;
+    for (const cand of roots) {
+      if (isExcludedNativeShellCandidate(cand)) continue;
+      if (cand.closest(`[${NATIVE_NAV_ATTR}="1"], ms-navbar, ms-navbar-v2`)) continue;
+      if (cand.querySelector('ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper, ms-autoscroll-container, ms-library')) continue;
+      const rect = cand.getBoundingClientRect();
+      if (rect.height > 120 || rect.top > 180) continue;
+
+      const text = (cand.textContent || '').replace(/\s+/g, ' ');
+      const hasToken = Boolean(cand.querySelector('ms-token-count, [class*="token-count" i]') || /\b\d[\d,]*\s*tokens?\b/i.test(text));
+      const btns = [...cand.querySelectorAll('button, a[role="button"]')];
+      let signals = 0;
+      for (const b of btns) {
+        const lbl = getLabel(b);
+        if (/\b(share|save|more_vert|compare|split|menu|untitled|edit)\b/i.test(lbl)) signals += 1;
+      }
+      if (hasToken || signals >= 2) {
+        best = cand;
+        break;
+      }
+    }
+
+    if (!best) {
+      const tokenEl = [...document.querySelectorAll('ms-token-count, [class*="token-count" i], span, div')].find((node) => {
+        if (isExcludedNativeShellCandidate(node) || node.closest(`[${NATIVE_NAV_ATTR}="1"], ms-navbar, ms-navbar-v2`)) return false;
+        if (node.children.length > 2) return false;
+        return /^\s*\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\s*$/i.test(node.textContent || '');
+      });
+      if (tokenEl) {
+        let curr = tokenEl.parentElement;
+        while (curr && curr !== document.body) {
+          if (curr.querySelector('ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper, ms-autoscroll-container, ms-library')) break;
+          const rect = curr.getBoundingClientRect();
+          if (rect.height > 120) break;
+          const btns = curr.querySelectorAll('button');
+          if (btns.length >= 2) {
+            best = curr;
+            break;
+          }
+          curr = curr.parentElement;
+        }
+      }
+    }
+
+    if (best) {
+      best.setAttribute(NATIVE_TOOLBAR_ATTR, '1');
+      state.nativeRefs.toolbarEl = best;
+      return best;
+    }
+    return null;
+  }
+
+  function detectAndHideZeroStateShowcase() {
+    if (!state.active || !isNewChatRoute() || document.querySelector('ms-chat-turn')) return;
+    const scope = document.querySelector('ms-chat-session, ms-prompt-switcher, ms-autoscroll-container, [role="main"]') || document.body;
+    if (!scope) return;
+
+    const tagCandidates = scope.querySelectorAll(
+      '[class*="zero-state" i], [class*="showcase" i], [class*="suggestion" i], [class*="hero" i], [class*="starter" i], ms-app-card'
+    );
+    const markSafeContainer = (node) => {
+      let target = node;
+      while (
+        target.parentElement &&
+        target.parentElement !== scope &&
+        target.parentElement !== document.body &&
+        !target.parentElement.matches('ms-chat-session, ms-prompt-switcher, ms-autoscroll-container, .chat-session-content') &&
+        !target.parentElement.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea, [contenteditable="true"]')
+      ) {
+        target = target.parentElement;
+      }
+      if (!target.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea, [contenteditable="true"]')) {
+        target.setAttribute(ZERO_STATE_ATTR, '1');
+      }
+    };
+
+    for (const node of tagCandidates) {
+      if (isExcludedNativeShellCandidate(node)) continue;
+      if (node.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea')) continue;
+      markSafeContainer(node);
+    }
+
+    for (const node of scope.querySelectorAll('h1, h2, h3, p, span, a, div')) {
+      if (isExcludedNativeShellCandidate(node) || node.closest(`[${ZERO_STATE_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${NATIVE_NAV_ATTR}="1"]`)) continue;
+      if (node.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea')) continue;
+      const txt = (node.textContent || '').trim();
+      if (!txt || txt.length > 160) continue;
+      if (
+        /^(?:Build with Gemini|Review my code before I ship it|Interactive Data Dashboard|E-commerce Landing Page|Event Landing Page)/i.test(txt)
+      ) {
+        markSafeContainer(node);
+      }
+    }
+  }
+
+  function findNativeSystemInstructionsTextarea() {
+    const candidates = document.querySelectorAll(
+      'ms-system-instructions textarea, ms-system-instructions-panel textarea, ' +
+      '.cdk-overlay-container textarea, [role="dialog"] textarea, mat-dialog-container textarea, ' +
+      'ms-right-side-panel textarea, ms-run-settings textarea, ms-prompt-run-settings textarea'
+    );
+    for (const ta of candidates) {
+      if (ta.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn`)) continue;
+      const aria = (ta.getAttribute('aria-label') || '').toLowerCase();
+      const ph = (ta.getAttribute('placeholder') || '').toLowerCase();
+      const inSysComp = Boolean(ta.closest('ms-system-instructions, ms-system-instructions-panel'));
+      const containerText = (ta.closest('.cdk-overlay-pane, [role="dialog"], mat-dialog-container, ms-right-side-panel')?.textContent || '').toLowerCase();
+      if (
+        inSysComp ||
+        aria.includes('system instruction') ||
+        aria.includes('instructions') ||
+        ph.includes('style instructions') ||
+        ph.includes('instructions for the model') ||
+        (containerText.includes('system instructions') && !aria.includes('title') && !ph.includes('title'))
+      ) {
+        return ta;
+      }
+    }
+    return null;
+  }
+
+  function findNativeSystemInstructionsOpener() {
+    const direct = document.querySelector(
+      'ms-system-instructions-panel button, ms-system-instructions button, ms-system-instructions-panel [role="button"], button[aria-label*="system instructions" i]'
+    );
+    if (direct && !isExcludedNativeShellCandidate(direct)) return direct;
+    const scope = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel');
+    if (!scope) return null;
+    return [...scope.querySelectorAll('button, [role="button"]')].find((b) => /system instructions/i.test(getLabel(b))) || null;
+  }
+
+  function restoreFocusIfLost(prevFocus) {
+    if (prevFocus && prevFocus.isConnected && document.activeElement !== prevFocus && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  async function syncSystemPromptToNative(text, { onlyIfEmpty = false } = {}) {
+    if (!state.active || isLibraryRoute()) return;
+    if (state.sysSyncRunning) {
+      state.sysSyncPending = { text, onlyIfEmpty };
+      return;
+    }
+
+    state.sysSyncRunning = true;
+    const prevFocus = document.activeElement;
+    let didOpenDrawer = false;
+    let ta = findNativeSystemInstructionsTextarea();
+
+    try {
+      document.documentElement?.setAttribute(SYS_SYNC_ATTR, '1');
+
+      if (!ta) {
+        ensureRunSettingsMounted();
+        const opener = findNativeSystemInstructionsOpener();
+        if (opener && isElementUsable(opener)) {
+          opener.click();
+          didOpenDrawer = true;
+          restoreFocusIfLost(prevFocus);
+          for (let i = 0; i < 12; i++) {
+            await sleep(40);
+            if (!state.active) return;
+            ta = findNativeSystemInstructionsTextarea();
+            if (ta) break;
+          }
+        }
+      }
+
+      if (ta && (!onlyIfEmpty || ta.value.trim() === '')) {
+        setNativeInputValue(ta, text);
+        restoreFocusIfLost(prevFocus);
+      }
+
+      if (didOpenDrawer) {
+        await sleep(45);
+        if (ta) {
+          const drawer = ta.closest('.cdk-overlay-pane, [role="dialog"], mat-dialog-container, ms-system-instructions, ms-system-instructions-panel, ms-right-side-panel');
+          const closeBtn = drawer
+            ? [...drawer.querySelectorAll('button')].find((b) => {
+                const lbl = getLabel(b);
+                return lbl.includes('close') || (b.getAttribute('iconname') || '').toLowerCase() === 'close';
+              })
+            : null;
+          if (closeBtn && isElementUsable(closeBtn)) {
+            closeBtn.click();
+          } else {
+            const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+            if (backdrop && ta.closest('.cdk-overlay-pane')) backdrop.click();
+            else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          }
+          await sleep(60);
+        }
+      }
+      restoreFocusIfLost(prevFocus);
+    } finally {
+      document.documentElement?.removeAttribute(SYS_SYNC_ATTR);
+      restoreFocusIfLost(prevFocus);
+      state.sysSyncRunning = false;
+
+      if (state.sysSyncPending !== null && state.active) {
+        const next = state.sysSyncPending;
+        state.sysSyncPending = null;
+        syncSystemPromptToNative(next.text, { onlyIfEmpty: next.onlyIfEmpty });
+      }
+    }
+  }
+
+  function scheduleDebouncedSystemPromptSync(text) {
+    clearTimeout(state.sysSyncDebounceTimer);
+    state.sysSyncDebounceTimer = setTimeout(() => {
+      state.sysSyncDebounceTimer = null;
+      if (state.active) syncSystemPromptToNative(text);
+    }, 450);
   }
 
   function findToolbarOrMenuControls() {
     const refs = state.nativeRefs;
-    const toolbar = document.querySelector('ms-toolbar');
-    const header = document.querySelector('ms-header-root');
+    const navbar = detectNativeLeftNavbar();
+    const toolbar = detectNativePromptToolbar();
+    const header = document.querySelector('ms-header-root, ms-header');
     const runSettings = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel');
 
     refs.modelBtn =
-      document.querySelector('ms-model-selector button, ms-model-selector-v3 button, button.model-selector-card') ||
+      document.querySelector('ms-model-selector button, ms-model-selector-v3 button, ms-model-selector-two-column button, button.model-selector-card') ||
       (runSettings ? [...runSettings.querySelectorAll('button')].find((b) => /\bgemini\b|\bmodel\b/i.test(getLabel(b)) && !b.closest(`#${UI_IDS.TOPBAR}`)) : null) ||
       null;
 
-    const toolbarBtns = [
-      ...(toolbar ? toolbar.querySelectorAll('button, a[role="button"]') : []),
-      ...(header ? header.querySelectorAll('button, a[role="button"]') : [])
-    ];
-    refs.saveBtn = toolbarBtns.find((b) => /\bsave\b/.test(getLabel(b))) || null;
-    refs.shareBtn = toolbarBtns.find((b) => /\bshare\b/.test(getLabel(b))) || null;
+    const candidateBtns = [];
+    const seen = new Set();
+    const addBtns = (root) => {
+      if (!root) return;
+      for (const b of root.querySelectorAll('button, a[role="button"]')) {
+        if (seen.has(b) || b.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper`)) continue;
+        if (navbar && navbar.contains(b)) continue;
+        seen.add(b);
+        candidateBtns.push(b);
+      }
+    };
+    addBtns(toolbar);
+    addBtns(header);
+    for (const extraBar of document.querySelectorAll('ms-prompt-switcher header, ms-chunk-editor header, ms-chat-session header')) {
+      addBtns(extraBar);
+    }
+
+    refs.saveBtn = candidateBtns.find((b) => {
+      const lbl = getLabel(b);
+      return /\bsave\b/.test(lbl) && !lbl.includes('save as default') && !lbl.includes('saved in');
+    }) || null;
+
+    refs.shareBtn = candidateBtns.find((b) => /\b(share|ios_share)\b/.test(getLabel(b))) || null;
+
     refs.rawBtn =
       document.querySelector('button[data-test-raw-mode]') ||
-      (toolbar ? [...toolbar.querySelectorAll('button')].find((b) => /\braw\s*mode\b/.test(getLabel(b))) : null) ||
+      candidateBtns.find((b) => /\braw\s*mode\b/.test(getLabel(b))) ||
       null;
-    refs.moreBtn = toolbar
-      ? toolbar.querySelector('button[iconname="more_vert"], button[aria-label="View more actions"], button[aria-label*="more actions" i]')
-      : null;
 
-    const tokenCandidates = document.querySelectorAll('ms-token-count span, ms-token-count h3.v3-font-body, ms-token-count, [class*="token-count"]');
+    refs.moreBtn =
+      candidateBtns.find((b) => {
+        const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
+        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        return icon === 'more_vert' || aria.includes('more actions') || aria.includes('more options');
+      }) ||
+      null;
+
+    const tokenCandidates = document.querySelectorAll('ms-token-count span, ms-token-count h3, ms-token-count, [class*="token-count" i]');
     refs.tokenEl = [...tokenCandidates].find((elNode) => (
-      !elNode.closest(`ms-chat-bottom-overlay, #${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`) &&
+      !elNode.closest(`ms-chat-bottom-overlay, #${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, [${NATIVE_NAV_ATTR}="1"]`) &&
       elNode.textContent.trim().length > 0
     )) || null;
 
-    refs.sysPromptTa =
-      document.querySelector('ms-system-instructions-panel textarea, ms-system-instructions textarea, textarea[aria-label*="system instructions" i]') ||
-      null;
+    if (!refs.tokenEl && toolbar) {
+      refs.tokenEl = [...toolbar.querySelectorAll('span, div, h3')].find((elNode) => (
+        elNode.children.length <= 1 && /\b\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\b/i.test(elNode.textContent || '')
+      )) || null;
+    }
+
+    refs.sysPromptTa = findNativeSystemInstructionsTextarea();
 
     refs.groundingBtn = findToolSwitch(
       '[data-test-id="searchAsAToolTooltip"]',
@@ -1563,17 +2023,6 @@
         'ms-thinking-level-setting mat-select, ms-thinking-level-setting [role="combobox"], ms-thinking-level-setting button, ' +
         'ms-thinking-budget-setting mat-select, ms-thinking-budget-setting [role="combobox"], ms-thinking-budget-setting button'
       ) || null;
-  }
-
-  function ensureSystemPromptTextarea() {
-    ensureRunSettingsMounted();
-    findToolbarOrMenuControls();
-    if (state.nativeRefs.sysPromptTa) return state.nativeRefs.sysPromptTa;
-    const trigger = document.querySelector(
-      'ms-system-instructions-panel button, ms-system-instructions button, ms-system-instructions-panel [role="button"], button[aria-label*="system instructions" i]'
-    );
-    if (trigger && isElementUsable(trigger)) trigger.click();
-    return document.querySelector('ms-system-instructions-panel textarea, ms-system-instructions textarea, textarea[aria-label*="system instructions" i]');
   }
 
   function hasOpenCdkOverlay() {
@@ -1624,8 +2073,14 @@
       '.actions.hover-or-edit button, ms-chat-turn-options button, .cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]'
     );
     for (const item of items) {
-      const txt = (item.textContent || '').trim().toLowerCase();
-      if (txt === 'copy as text' || txt.includes('copy as text')) {
+      const cleanTxt = getNonIconText(item).toLowerCase();
+      const fullTxt = (item.textContent || '').trim().toLowerCase();
+      if (
+        cleanTxt.includes('copy as text') ||
+        fullTxt.includes('copy as text') ||
+        cleanTxt.includes('make this an app') ||
+        fullTxt.includes('make this an app')
+      ) {
         if (!state.hiddenActionBtns.has(item)) {
           state.hiddenActionBtns.set(item, {
             display: item.style.getPropertyValue('display'),
@@ -1635,22 +2090,34 @@
         item.style.setProperty('display', 'none', 'important');
         continue;
       }
+
       const ariaLower = (item.getAttribute('aria-label') || '').toLowerCase();
-      if (!state.modifiedCopyBtns.has(item) && (txt.includes('copy as markdown') || ariaLower.includes('copy as markdown'))) {
-        const labelSpan = item.querySelector('.mdc-list-item__primary-text, .mat-mdc-menu-item-text, span:not(.mat-icon)');
+      if (!state.modifiedCopyBtns.has(item) && (cleanTxt.includes('copy as markdown') || fullTxt.includes('copy as markdown') || ariaLower.includes('copy as markdown'))) {
+        const modifiedTextNodes = [];
+        const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (!node.nodeValue || !/copy\s+as\s+markdown/i.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
+            const p = node.parentElement;
+            if (p && p.closest(ICON_ONLY_SELECTOR)) return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+          modifiedTextNodes.push({ node: textNode, origValue: textNode.nodeValue });
+          textNode.nodeValue = textNode.nodeValue.replace(/copy\s+as\s+markdown/gi, 'Copy');
+        }
+
         state.modifiedCopyBtns.set(item, {
           hadAriaLabel: item.hasAttribute('aria-label'),
           ariaLabel: item.getAttribute('aria-label'),
           hadTitle: item.hasAttribute('title'),
           title: item.getAttribute('title'),
-          span: labelSpan || null,
-          spanText: labelSpan ? labelSpan.textContent : null
+          textNodes: modifiedTextNodes
         });
-        item.setAttribute('aria-label', 'Copy');
-        item.setAttribute('title', 'Copy');
-        if (labelSpan && /copy as markdown/i.test(labelSpan.textContent || '')) {
-          labelSpan.textContent = 'Copy';
-        }
+
+        if (ariaLower.includes('copy as markdown')) item.setAttribute('aria-label', 'Copy');
+        if ((item.getAttribute('title') || '').toLowerCase().includes('copy as markdown')) item.setAttribute('title', 'Copy');
       }
     }
   }
@@ -1670,8 +2137,8 @@
         else item.removeAttribute('aria-label');
         if (orig.hadTitle) item.setAttribute('title', orig.title);
         else item.removeAttribute('title');
-        if (orig.span && orig.span.isConnected && orig.spanText !== null) {
-          orig.span.textContent = orig.spanText;
+        for (const entry of orig.textNodes || []) {
+          if (entry.node?.isConnected) entry.node.nodeValue = entry.origValue;
         }
       }
     }
@@ -1710,29 +2177,51 @@
   function tryCaptureActiveAccountLabel() {
     if (!state.active || state.accountCaptureDoneForHref === location.href) return;
     const slot = getActiveSlot();
-    const candidates = document.querySelectorAll(
+    const navbar = detectNativeLeftNavbar();
+
+    const candidates = [];
+    const seen = new Set();
+    const pushCandidates = (nodeList) => {
+      for (const elNode of nodeList) {
+        if (!seen.has(elNode)) {
+          seen.add(elNode);
+          candidates.push(elNode);
+        }
+      }
+    };
+
+    if (navbar) {
+      pushCandidates(navbar.querySelectorAll('button, a, span, div, img, [aria-label*="@"], [title*="@"]'));
+    }
+    pushCandidates(document.querySelectorAll(
       'ms-header-root button[aria-label*="@"], ms-header-root img[alt*="@"], ms-header-root [data-test-id*="account" i], ' +
-      'ms-navbar button[aria-label*="@"], ms-navbar [class*="email"], ms-navbar [class*="account"], ms-navbar button[aria-label*="Google Account" i]'
-    );
+      'ms-navbar button[aria-label*="@"], ms-navbar [class*="email"], ms-navbar [class*="account"], ms-navbar button[aria-label*="Google Account" i], ' +
+      'ms-navbar-v2 button, ms-navbar-v2 [class*="email" i], ms-navbar-v2 [class*="account" i], ms-navbar-v2 [class*="user" i]'
+    ));
+
     let captured = '';
     for (const elNode of candidates) {
       if (elNode.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box, ms-library, .cdk-overlay-container`)) {
         continue;
       }
-      const raw = [elNode.getAttribute('aria-label'), elNode.getAttribute('alt'), elNode.getAttribute('title'), elNode.textContent]
+      const attrText = [elNode.getAttribute('aria-label'), elNode.getAttribute('alt'), elNode.getAttribute('title')]
         .filter(Boolean)
         .join(' ');
-      const emailMatch = EMAIL_RE.exec(raw);
+      let emailMatch = EMAIL_RE.exec(attrText);
+      if (!emailMatch && elNode.children.length <= 3) {
+        emailMatch = EMAIL_RE.exec(elNode.textContent || '');
+      }
       if (emailMatch) {
         captured = emailMatch[0];
         break;
       }
-      const gaMatch = /google account:\s*([^(\n]+)/i.exec(raw);
+      const gaMatch = /google account:\s*([^(\n]+)/i.exec(attrText);
       if (gaMatch && gaMatch[1].trim()) {
         captured = gaMatch[1].trim();
         break;
       }
     }
+
     if (captured) {
       state.accountCaptureDoneForHref = location.href;
       if (state.accounts[String(slot)].captured !== captured) {
@@ -1775,17 +2264,6 @@
       const hasSettingsInDom = isRunSettingsMounted();
       let allDone = true;
 
-      if (state.defaultSystemPrompt !== '') {
-        const ta = ensureSystemPromptTextarea();
-        if (ta) {
-          if (!document.querySelector('ms-chat-turn') && ta.value.trim() === '') {
-            setNativeInputValue(ta, state.defaultSystemPrompt);
-          }
-        } else {
-          allDone = false;
-        }
-      }
-
       if (state.nativeRefs.groundingBtn) {
         if (isSwitchChecked(state.nativeRefs.groundingBtn) === false && isElementUsable(state.nativeRefs.groundingBtn)) {
           state.nativeRefs.groundingBtn.click();
@@ -1804,6 +2282,11 @@
 
       if ((hasSettingsInDom && allDone) || state.newChatRetries >= 18) {
         state.newChatAppliedKey = sessionKey;
+        if (state.defaultSystemPrompt !== '' && !document.querySelector('ms-chat-turn')) {
+          state.sessionSystemPrompt = state.defaultSystemPrompt;
+          state.sysDraftHref = location.href;
+          syncSystemPromptToNative(state.defaultSystemPrompt, { onlyIfEmpty: true });
+        }
         syncTopbarAndPopover();
         return;
       }
@@ -1862,12 +2345,46 @@
     const slot = getActiveSlot();
     const prefix = slot === 0 && !ACCOUNT_SLOT_RE.test(location.pathname) ? '' : `/u/${slot}`;
     const fullPath = `${prefix}${subPath}`;
-    const nativeLink = [...document.querySelectorAll('ms-navbar a[href], mat-sidenav a[href]')].find((a) => {
+    const nativeLink = [...document.querySelectorAll('ms-navbar a[href], ms-navbar-v2 a[href], mat-sidenav a[href]')].find((a) => {
       const href = a.getAttribute('href') || '';
       return href === fullPath || href.endsWith(subPath);
     });
     if (nativeLink) nativeLink.click();
     else location.assign(fullPath);
+  }
+
+  function triggerMoreMenuItem(matchRe) {
+    if (!state.nativeRefs.moreBtn || state.moreMenuBusy) return;
+    state.moreMenuBusy = true;
+    state.nativeRefs.moreBtn.click();
+
+    let attempts = 0;
+    const pollMenu = () => {
+      state.moreMenuTimer = null;
+      if (!state.active) {
+        state.moreMenuBusy = false;
+        return;
+      }
+      const targetItem = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')]
+        .find((b) => matchRe.test(getLabel(b)));
+      if (targetItem) {
+        targetItem.click();
+        state.moreMenuBusy = false;
+        setTimeout(syncTopbarAndPopover, 120);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 6) {
+        state.moreMenuTimer = setTimeout(pollMenu, 50);
+        return;
+      }
+      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+      if (backdrop) backdrop.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      state.moreMenuBusy = false;
+      setTimeout(syncTopbarAndPopover, 120);
+    };
+    state.moreMenuTimer = setTimeout(pollMenu, 60);
   }
 
   function toggleRawMode() {
@@ -1877,37 +2394,19 @@
       setTimeout(syncTopbarAndPopover, 120);
       return;
     }
-    if (!state.nativeRefs.moreBtn || state.rawModeBusy) return;
-    state.rawModeBusy = true;
-    state.nativeRefs.moreBtn.click();
+    triggerMoreMenuItem(/\braw\s*mode\b/i);
+  }
 
-    let attempts = 0;
-    const pollMenu = () => {
-      state.rawModeTimer = null;
-      if (!state.active) {
-        state.rawModeBusy = false;
-        return;
-      }
-      const rawItem = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')]
-        .find((b) => /\braw\s*mode\b/i.test(getLabel(b)));
-      if (rawItem) {
-        rawItem.click();
-        state.rawModeBusy = false;
-        setTimeout(syncTopbarAndPopover, 120);
-        return;
-      }
-      attempts += 1;
-      if (attempts < 6) {
-        state.rawModeTimer = setTimeout(pollMenu, 50);
-        return;
-      }
-      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
-      if (backdrop) backdrop.click();
-      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-      state.rawModeBusy = false;
+  function triggerSaveAction() {
+    findToolbarOrMenuControls();
+    if (state.nativeRefs.saveBtn && isElementUsable(state.nativeRefs.saveBtn)) {
+      state.nativeRefs.saveBtn.click();
       setTimeout(syncTopbarAndPopover, 120);
-    };
-    state.rawModeTimer = setTimeout(pollMenu, 60);
+      return;
+    }
+    if (state.nativeRefs.moreBtn && isElementUsable(state.nativeRefs.moreBtn)) {
+      triggerMoreMenuItem(/^(?:save\b|save\s+prompt\b|save\s+changes\b|make\s+a\s+copy\b)/i);
+    }
   }
 
   function toggleSettingsPopover(force) {
@@ -1949,6 +2448,8 @@
     state.accounts = loadAccountsState();
     state.prefs = loadPrefsState();
     state.defaultSystemPrompt = '';
+    state.sessionSystemPrompt = '';
+    state.sysDraftHref = '';
     state.accountCaptureDoneForHref = '';
     state.resetConfirmArmed = false;
     if (ui.resetConfirmRow) ui.resetConfirmRow.style.display = 'none';
@@ -2010,19 +2511,27 @@
         ui.modelBtn.style.display = 'none';
       } else {
         ui.modelBtn.style.removeProperty('display');
-        const rawModel = (refs.modelBtn?.textContent || '').replace(/\s+/g, ' ').trim();
-        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 26)}${rawModel.length > 26 ? '...' : ''} ▾` : 'Model ▾';
+        const rawModel = extractModelDisplayName(refs.modelBtn);
+        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''} ▾` : 'Model ▾';
         ui.modelBtn.disabled = !refs.modelBtn;
       }
     }
 
-    for (const [btn, nativeBtn] of [[ui.saveBtn, refs.saveBtn], [ui.shareBtn, refs.shareBtn]]) {
-      if (!btn) continue;
+    if (ui.saveBtn) {
       if (inLibrary) {
-        btn.style.display = 'none';
+        ui.saveBtn.style.display = 'none';
       } else {
-        btn.style.removeProperty('display');
-        btn.disabled = !isElementUsable(nativeBtn);
+        ui.saveBtn.style.removeProperty('display');
+        ui.saveBtn.disabled = refs.saveBtn ? !isElementUsable(refs.saveBtn) : !isElementUsable(refs.moreBtn);
+      }
+    }
+
+    if (ui.shareBtn) {
+      if (inLibrary) {
+        ui.shareBtn.style.display = 'none';
+      } else {
+        ui.shareBtn.style.removeProperty('display');
+        ui.shareBtn.disabled = !isElementUsable(refs.shareBtn);
       }
     }
 
@@ -2054,8 +2563,14 @@
     ui.keepChatBtn?.setAttribute('data-active', state.prefs.keepChat ? '1' : '0');
 
     if (state.settingsOpen && !inLibrary) {
-      if (ui.sysPromptTa && document.activeElement !== ui.sysPromptTa) {
-        ui.sysPromptTa.value = refs.sysPromptTa ? refs.sysPromptTa.value : state.defaultSystemPrompt;
+      if (ui.sysPromptTa && document.activeElement !== ui.sysPromptTa && !state.sysSyncRunning && !state.sysSyncDebounceTimer) {
+        if (state.sysDraftHref === location.href && state.sessionSystemPrompt !== null) {
+          ui.sysPromptTa.value = state.sessionSystemPrompt;
+        } else if (refs.sysPromptTa) {
+          ui.sysPromptTa.value = refs.sysPromptTa.value;
+        } else {
+          ui.sysPromptTa.value = isNewChatRoute() ? state.defaultSystemPrompt : '';
+        }
       }
       if (ui.sysStatusEl) {
         ui.sysStatusEl.textContent = state.defaultSystemPrompt
@@ -2100,10 +2615,7 @@
       openNativeControlWithRevealFallback(state.nativeRefs.modelBtn, 'model');
     });
     ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover());
-    ui.saveBtn = makeButton('Save', () => {
-      findToolbarOrMenuControls();
-      state.nativeRefs.saveBtn?.click();
-    });
+    ui.saveBtn = makeButton('Save', triggerSaveAction);
     ui.shareBtn = makeButton('Share', () => {
       findToolbarOrMenuControls();
       state.nativeRefs.shareBtn?.click();
@@ -2161,25 +2673,37 @@
     ui.sysPromptTa.placeholder = 'Enter system prompt...';
     ui.sysPromptTa.setAttribute('dir', 'auto');
     ui.sysPromptTa.addEventListener('input', () => {
-      const ta = ensureSystemPromptTextarea();
-      if (ta) setNativeInputValue(ta, ui.sysPromptTa.value);
+      state.sessionSystemPrompt = ui.sysPromptTa.value;
+      state.sysDraftHref = location.href;
+      scheduleDebouncedSystemPromptSync(ui.sysPromptTa.value);
     });
 
     const sysActions = el('div', 'ais-field-row');
     ui.sysClearBtn = makeButton('Clear', () => {
+      clearTimeout(state.sysSyncDebounceTimer);
+      state.sysSyncDebounceTimer = null;
       ui.sysPromptTa.value = '';
-      const ta = ensureSystemPromptTextarea();
-      if (ta) setNativeInputValue(ta, '');
+      state.sessionSystemPrompt = '';
+      state.sysDraftHref = location.href;
+      syncSystemPromptToNative('');
     });
     ui.sysSaveDefaultBtn = makeButton('Save as Default', () => {
+      clearTimeout(state.sysSyncDebounceTimer);
+      state.sysSyncDebounceTimer = null;
       state.defaultSystemPrompt = ui.sysPromptTa.value;
+      state.sessionSystemPrompt = ui.sysPromptTa.value;
+      state.sysDraftHref = location.href;
       gmSet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, state.defaultSystemPrompt);
+      syncSystemPromptToNative(state.defaultSystemPrompt);
       syncTopbarAndPopover();
     });
     const sysLoadDefaultBtn = makeButton('Use Default', () => {
+      clearTimeout(state.sysSyncDebounceTimer);
+      state.sysSyncDebounceTimer = null;
       ui.sysPromptTa.value = state.defaultSystemPrompt;
-      const ta = ensureSystemPromptTextarea();
-      if (ta) setNativeInputValue(ta, state.defaultSystemPrompt);
+      state.sessionSystemPrompt = state.defaultSystemPrompt;
+      state.sysDraftHref = location.href;
+      syncSystemPromptToNative(state.defaultSystemPrompt);
     });
     sysActions.append(ui.sysClearBtn, sysLoadDefaultBtn, ui.sysSaveDefaultBtn);
     sysField.append(sysHeader, ui.sysPromptTa, sysActions);
@@ -2278,6 +2802,9 @@
       state.syncRafId = null;
       if (!state.active) return;
       buildTopbarAndPopovers();
+      detectNativeLeftNavbar();
+      detectNativePromptToolbar();
+      detectAndHideZeroStateShowcase();
       processThinkingBlocks();
       processTurnActionLabels();
       tryCaptureActiveAccountLabel();
@@ -2299,10 +2826,16 @@
         if (attr.name.startsWith('data-ais-')) html.removeAttribute(attr.name);
       }
     }
-    for (const elNode of document.querySelectorAll(`[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}]`)) {
+    for (const elNode of document.querySelectorAll(
+      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}]`
+    )) {
       elNode.removeAttribute(SCOPE_ATTR);
       elNode.removeAttribute(BOOT_ATTR);
       elNode.removeAttribute(REVEAL_ATTR);
+      elNode.removeAttribute(SYS_SYNC_ATTR);
+      elNode.removeAttribute(NATIVE_NAV_ATTR);
+      elNode.removeAttribute(NATIVE_TOOLBAR_ATTR);
+      elNode.removeAttribute(ZERO_STATE_ATTR);
     }
   }
 
@@ -2332,9 +2865,15 @@
     clearRevealMode();
     clearTimeout(state.newChatTimer);
     state.newChatTimer = null;
-    clearTimeout(state.rawModeTimer);
-    state.rawModeTimer = null;
-    state.rawModeBusy = false;
+    clearTimeout(state.moreMenuTimer);
+    state.moreMenuTimer = null;
+    state.moreMenuBusy = false;
+    clearTimeout(state.sysSyncDebounceTimer);
+    state.sysSyncDebounceTimer = null;
+    state.sysSyncPending = null;
+    state.sysSyncRunning = false;
+    state.sessionSystemPrompt = null;
+    state.sysDraftHref = '';
     clearTimeout(heightResetTimer);
     heightResetTimer = null;
     if (state.syncRafId !== null) cancelAnimationFrame(state.syncRafId);
@@ -2357,6 +2896,10 @@
   function handleRouteChange() {
     state.lastHref = location.href;
     clearRevealMode();
+    clearTimeout(state.sysSyncDebounceTimer);
+    state.sysSyncDebounceTimer = null;
+    state.sessionSystemPrompt = null;
+    state.sysDraftHref = '';
     const shouldBeActive = isScopedRoute(location.pathname);
     if (shouldBeActive) {
       if (!state.active) activateScope();
@@ -2439,7 +2982,7 @@
 
       if (
         document.documentElement?.hasAttribute(REVEAL_ATTR) &&
-        !e.target.closest('ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
+        !e.target.closest('ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
         e.target !== ui.modelBtn &&
         e.target !== ui.thinkingBtn
       ) {
