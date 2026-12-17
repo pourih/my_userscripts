@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.2.0
+// @version      1.3.0
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -45,6 +45,7 @@
   const NATIVE_NAV_ATTR = 'data-ais-native-navbar';
   const NATIVE_TOOLBAR_ATTR = 'data-ais-native-toolbar';
   const ZERO_STATE_ATTR = 'data-ais-zero-state';
+  const STRAY_ARROW_ATTR = 'data-ais-stray-arrow';
   const UI_IGNORE_CLASS = 'ais-ui-ignore';
   const ACCOUNT_SLOTS = [0, 1, 2, 3, 4, 5];
 
@@ -230,6 +231,11 @@
       ms-paid-api-key-button,
       ms-get-code-button,
       ms-history-drawer,
+      ms-scroll-to-bottom,
+      [class*="scroll-to-bottom" i],
+      [class*="scroll-bottom" i],
+      [class*="jump-to-bottom" i],
+      [${STRAY_ARROW_ATTR}="1"],
       .upgrade-card-wrapper,
       .mat-ripple-element,
       .mdc-button__ripple,
@@ -296,11 +302,21 @@
     }
 
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
-      z-index: 2147482999 !important;
+      z-index: 2147483002 !important;
       overflow: visible !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-model-carousel, ms-model-selector, ms-model-selector-v3),
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
+      top: 48px !important;
+      left: var(--ais-model-left, 12px) !important;
+      right: auto !important;
+      bottom: auto !important;
+      width: 380px !important;
+      max-width: calc(100vw - 24px) !important;
+      max-height: 75vh !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column),
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
       visibility: visible !important;
       pointer-events: auto !important;
@@ -308,6 +324,33 @@
       border: 1px solid var(--ais-border-strong) !important;
       border-radius: 10px !important;
       padding: 10px !important;
+      max-height: 75vh !important;
+      overflow-y: auto !important;
+      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid) {
+      position: fixed !important;
+      top: 48px !important;
+      left: var(--ais-model-left, 12px) !important;
+      right: auto !important;
+      bottom: auto !important;
+      width: 380px !important;
+      max-width: calc(100vw - 24px) !important;
+      max-height: 75vh !important;
+      transform: none !important;
+      z-index: 2147483002 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid) > * {
+      width: 100% !important;
+      max-width: 100% !important;
+      max-height: 75vh !important;
+      overflow-y: auto !important;
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 10px !important;
+      box-sizing: border-box !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(
@@ -332,11 +375,7 @@
       ms-prompt-renderer,
       ms-chunk-editor,
       ms-chat-session,
-      ms-autoscroll-container,
-      ms-chat-bottom-overlay,
-      ms-chat-session footer,
-      .chat-bottom-overlay,
-      .prompt-box-container
+      ms-autoscroll-container
     ) {
       background: var(--ais-bg) !important;
       background-color: var(--ais-bg) !important;
@@ -349,13 +388,17 @@
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-bottom-overlay
+      ms-chat-bottom-overlay,
+      .chat-bottom-overlay,
+      ms-chat-session footer
     )::before,
     html[${SCOPE_ATTR}="1"] :is(
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-bottom-overlay
+      ms-chat-bottom-overlay,
+      .chat-bottom-overlay,
+      ms-chat-session footer
     )::after {
       background: transparent !important;
       background-color: transparent !important;
@@ -370,10 +413,70 @@
       margin: 0 !important;
     }
 
-    html[${SCOPE_ATTR}="1"] ms-chat-bottom-overlay > :not(ms-prompt-box):not(:has(ms-prompt-box)) {
-      background: var(--ais-bg) !important;
-      background-color: var(--ais-bg) !important;
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-session,
+      ms-chat-session > .chat-view-container,
+      ms-chat-session > div:has(ms-autoscroll-container)
+    ) {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 auto !important;
+      min-height: calc(100dvh - 44px) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-autoscroll-container {
+      flex: 1 1 auto !important;
+      min-height: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-session:not(:has(ms-chat-turn)) :is(ms-autoscroll-container, .chat-session-content) {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-session:has(ms-chat-turn) .chat-session-content {
+      padding-bottom: 140px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-bottom-overlay,
+      .chat-bottom-overlay,
+      ms-chat-session footer
+    ) {
+      margin-top: auto !important;
+      flex-shrink: 0 !important;
+      padding-bottom: 16px !important;
+      pointer-events: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-bottom-overlay,
+      .chat-bottom-overlay,
+      ms-chat-session footer,
+      ms-chat-bottom-overlay > div,
+      ms-chat-bottom-overlay > div > div,
+      ms-chat-session footer > div,
+      ms-prompt-box
+    ) {
+      background: transparent !important;
+      background-color: transparent !important;
       background-image: none !important;
+      mask-image: none !important;
+      -webkit-mask-image: none !important;
+      box-shadow: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-chat-bottom-overlay,
+      .chat-bottom-overlay,
+      ms-chat-session footer
+    ) :is(ms-prompt-box, ms-prompt-input-wrapper, button, a, input, textarea, [role="button"], [contenteditable="true"]) {
+      pointer-events: auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-session:not(:has(ms-chat-turn)) ms-prompt-box {
+      margin-top: auto !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(.chat-session-content, ms-prompt-box, .prompt-box-container) {
@@ -381,11 +484,6 @@
       width: 100% !important;
       margin-inline: auto !important;
       box-sizing: border-box !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] ms-prompt-box {
-      background: var(--ais-bg) !important;
-      background-image: none !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-prompt-input-wrapper,
@@ -400,6 +498,15 @@
     html[${SCOPE_ATTR}="1"] ms-prompt-box textarea {
       color: var(--ais-text) !important;
       background: transparent !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-items-scrollbar, ms-prompt-scrollbar) {
+      opacity: 0.45 !important;
+      right: 6px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-items-scrollbar, ms-prompt-scrollbar):hover {
+      opacity: 0.85 !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-chat-turn {
@@ -1823,6 +1930,43 @@
     }
   }
 
+  function detectAndHideStrayRightArrow() {
+    if (!state.active || isLibraryRoute()) return;
+    const minRight = window.innerWidth - 84;
+    const maxBottom = window.innerHeight - 16;
+    const candidates = document.querySelectorAll(
+      'button, [role="button"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, svg'
+    );
+    for (const node of candidates) {
+      if (node.hasAttribute(STRAY_ARROW_ATTR) || isExcludedNativeShellCandidate(node)) continue;
+      if (node.closest(`button[id^="scrollbar-item-"], [${NATIVE_NAV_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${ZERO_STATE_ATTR}="1"], [${STRAY_ARROW_ATTR}="1"]`)) {
+        continue;
+      }
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.width > 52 || rect.height > 52) continue;
+      if (rect.right < minRight || rect.top <= 48 || rect.bottom >= maxBottom) continue;
+
+      const isActionableTag = node.matches('button, [role="button"]');
+      const parentBtn = isActionableTag ? node : node.closest('button, [role="button"]');
+      if (!isActionableTag && parentBtn) {
+        if (parentBtn.matches('button[id^="scrollbar-item-"]') || isExcludedNativeShellCandidate(parentBtn)) continue;
+      }
+
+      const target = parentBtn || node;
+      if (getNonIconText(target) !== '') continue;
+
+      const lbl = getLabel(target);
+      const iconText = (target.querySelector('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded')?.textContent || target.textContent || '').trim().toLowerCase();
+      const hasDownIcon = /^(?:keyboard_arrow_down|expand_more|arrow_downward|stat_minus_1|south|chevron_right|chevron_left)$/i.test(iconText);
+      const hasSvgOnly = Boolean(target.matches('svg') || target.querySelector('svg'));
+      const hasScrollHint = /\b(scroll|bottom|down|collapse|expand|chevron|arrow)\b/i.test(`${lbl} ${target.className || ''}`);
+
+      if (hasDownIcon || hasScrollHint || hasSvgOnly) {
+        target.setAttribute(STRAY_ARROW_ATTR, '1');
+      }
+    }
+  }
+
   function findNativeSystemInstructionsTextarea() {
     const candidates = document.querySelectorAll(
       'ms-system-instructions textarea, ms-system-instructions-panel textarea, ' +
@@ -2030,10 +2174,40 @@
     if (!container) return false;
     for (const pane of container.querySelectorAll('.cdk-overlay-pane')) {
       if (pane.childElementCount === 0) continue;
+      if (pane.querySelector('mat-tooltip-component')) continue;
+      const rect = pane.getBoundingClientRect();
+      if (rect.width > 120 && rect.height > 120) return true;
+    }
+    return false;
+  }
+
+  function hasOpenModelOverlay() {
+    const container = document.querySelector('.cdk-overlay-container');
+    if (!container) return false;
+    for (const pane of container.querySelectorAll('.cdk-overlay-pane')) {
+      if (!pane.querySelector('ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid')) continue;
       const rect = pane.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) return true;
     }
     return false;
+  }
+
+  function updateModelAnchorVar() {
+    if (!ui.modelBtn || !document.documentElement) return;
+    const rect = ui.modelBtn.getBoundingClientRect();
+    const leftPx = rect.width > 0
+      ? Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, window.innerWidth - 392))
+      : 12;
+    document.documentElement.style.setProperty('--ais-model-left', `${leftPx}px`);
+  }
+
+  function closeOpenModelPicker() {
+    clearRevealMode();
+    if (hasOpenModelOverlay()) {
+      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+      if (backdrop) backdrop.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    }
   }
 
   function clearRevealMode() {
@@ -2044,6 +2218,14 @@
 
   function openNativeControlWithRevealFallback(ctrl, revealType) {
     if (!ctrl || !isElementUsable(ctrl)) return;
+    if (revealType === 'model') {
+      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay()) {
+        closeOpenModelPicker();
+        syncTopbarAndPopover();
+        return;
+      }
+      updateModelAnchorVar();
+    }
     clearRevealMode();
     ctrl.click();
     state.revealTimer = setTimeout(() => {
@@ -2052,6 +2234,7 @@
       if (!hasOpenCdkOverlay()) {
         document.documentElement?.setAttribute(REVEAL_ATTR, revealType);
       }
+      syncTopbarAndPopover();
     }, 80);
   }
 
@@ -2413,6 +2596,7 @@
     state.settingsOpen = typeof force === 'boolean' ? force : !state.settingsOpen;
     if (state.settingsOpen) {
       state.labelEditorOpen = false;
+      closeOpenModelPicker();
       ensureRunSettingsMounted();
       syncTopbarAndPopover();
     }
@@ -2426,6 +2610,7 @@
     state.labelEditorOpen = typeof force === 'boolean' ? force : !state.labelEditorOpen;
     if (state.labelEditorOpen) {
       state.settingsOpen = false;
+      closeOpenModelPicker();
       renderLabelEditorRows();
     }
     ui.labelEditor?.setAttribute('data-open', state.labelEditorOpen ? '1' : '0');
@@ -2512,8 +2697,10 @@
       } else {
         ui.modelBtn.style.removeProperty('display');
         const rawModel = extractModelDisplayName(refs.modelBtn);
-        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''} ▾` : 'Model ▾';
+        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''}` : 'Model';
         ui.modelBtn.disabled = !refs.modelBtn;
+        const modelOpen = document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay();
+        ui.modelBtn.setAttribute('data-active', modelOpen ? '1' : '0');
       }
     }
 
@@ -2609,11 +2796,14 @@
     const leftGroup = el('div', 'ais-group');
     ui.newChatBtn = makeButton('New Chat', () => triggerSpaNav('/prompts/new_chat'));
     ui.libraryBtn = makeButton('Library', () => triggerSpaNav('/library'));
-    ui.modelBtn = makeButton('Model ▾', () => {
+    ui.modelBtn = makeButton('Model', () => {
+      if (state.settingsOpen) toggleSettingsPopover(false);
+      if (state.labelEditorOpen) toggleLabelEditor(false);
       ensureRunSettingsMounted();
       findToolbarOrMenuControls();
       openNativeControlWithRevealFallback(state.nativeRefs.modelBtn, 'model');
     });
+    ui.modelBtn.title = 'Switch model';
     ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover());
     ui.saveBtn = makeButton('Save', triggerSaveAction);
     ui.shareBtn = makeButton('Share', () => {
@@ -2805,6 +2995,7 @@
       detectNativeLeftNavbar();
       detectNativePromptToolbar();
       detectAndHideZeroStateShowcase();
+      detectAndHideStrayRightArrow();
       processThinkingBlocks();
       processTurnActionLabels();
       tryCaptureActiveAccountLabel();
@@ -2822,12 +3013,13 @@
   function clearAllAisAttributes() {
     const html = document.documentElement;
     if (html) {
+      html.style.removeProperty('--ais-model-left');
       for (const attr of [...html.attributes]) {
         if (attr.name.startsWith('data-ais-')) html.removeAttribute(attr.name);
       }
     }
     for (const elNode of document.querySelectorAll(
-      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}]`
+      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}]`
     )) {
       elNode.removeAttribute(SCOPE_ATTR);
       elNode.removeAttribute(BOOT_ATTR);
@@ -2836,6 +3028,7 @@
       elNode.removeAttribute(NATIVE_NAV_ATTR);
       elNode.removeAttribute(NATIVE_TOOLBAR_ATTR);
       elNode.removeAttribute(ZERO_STATE_ATTR);
+      elNode.removeAttribute(STRAY_ARROW_ATTR);
     }
   }
 
@@ -3041,7 +3234,10 @@
     }, true);
 
     window.addEventListener('resize', () => {
-      if (state.active) requestAnimationFrame(syncAllTurnEditors);
+      if (state.active) {
+        updateModelAnchorVar();
+        requestAnimationFrame(syncAllTurnEditors);
+      }
     }, { passive: true });
   }
 
