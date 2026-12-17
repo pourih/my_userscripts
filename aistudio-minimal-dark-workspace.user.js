@@ -1,0 +1,2533 @@
+// ==UserScript==
+// @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
+// @namespace    aistudio-minimal-dark-workspace
+// @version      1.1.0
+// @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
+// @match        https://aistudio.google.com/*
+// @run-at       document-start
+// @noframes
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @connect      cdn.jsdelivr.net
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STORAGE_KEYS = {
+    DEFAULT_SYS_PROMPT: 'ais_default_system_prompt_v1',
+    ACCOUNTS: 'ais_accounts_v1',
+    PREFS: 'ais_prefs_v1'
+  };
+
+  const STYLE_IDS = {
+    THEME: 'ais-min-theme-style',
+    BIDI: 'ais-min-bidi-style',
+    FONT: 'ais-min-font-style'
+  };
+
+  const UI_IDS = {
+    TOPBAR: 'ais-topbar',
+    SETTINGS_POPOVER: 'ais-settings-popover',
+    LABEL_EDITOR: 'ais-label-editor'
+  };
+
+  const SCOPE_ATTR = 'data-ais-active';
+  const BOOT_ATTR = 'data-ais-booting';
+  const REVEAL_ATTR = 'data-ais-reveal';
+  const UI_IGNORE_CLASS = 'ais-ui-ignore';
+  const ACCOUNT_SLOTS = [0, 1, 2, 3, 4, 5];
+
+  const wordSet = (str) => new Set(str.split(' '));
+
+  const SCOPED_ROUTE_RE = /^\/(?:u\/[0-5]\/)?(?:prompts(?:\/.*)?|library(?:\/.*)?)$/i;
+  const NEW_CHAT_ROUTE_RE = /^\/(?:u\/[0-5]\/)?prompts\/new_chat(?:\/.*)?$/i;
+  const LIBRARY_ROUTE_RE = /^\/(?:u\/[0-5]\/)?library(?:\/.*)?$/i;
+  const ACCOUNT_SLOT_RE = /^\/u\/([0-5])(?:\/|$)/;
+
+  const isScopedRoute = (path = location.pathname) => SCOPED_ROUTE_RE.test(path);
+  const isNewChatRoute = (path = location.pathname) => NEW_CHAT_ROUTE_RE.test(path);
+  const isLibraryRoute = (path = location.pathname) => LIBRARY_ROUTE_RE.test(path);
+  const getActiveSlot = (path = location.pathname) => {
+    const m = ACCOUNT_SLOT_RE.exec(path);
+    const n = m ? Number(m[1]) : 0;
+    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : 0;
+  };
+  const stripSlotPrefix = (path = location.pathname) => {
+    const stripped = path.replace(/^\/u\/\d+(?=\/|$)/, '');
+    return stripped || '/';
+  };
+
+  function gmGet(key, fallback) {
+    try {
+      if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
+    } catch {}
+    return fallback;
+  }
+
+  function gmSet(key, val) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, val);
+    } catch {}
+  }
+
+  function gmDelete(key) {
+    try {
+      if (typeof GM_deleteValue === 'function') GM_deleteValue(key);
+    } catch {}
+  }
+
+  function loadAccountsState() {
+    const raw = gmGet(STORAGE_KEYS.ACCOUNTS, null);
+    const base = {};
+    for (const s of ACCOUNT_SLOTS) {
+      const entry = raw && typeof raw === 'object' ? raw[String(s)] : null;
+      base[String(s)] = {
+        captured: typeof entry?.captured === 'string' ? entry.captured : '',
+        custom: typeof entry?.custom === 'string' ? entry.custom : ''
+      };
+    }
+    return base;
+  }
+
+  function loadPrefsState() {
+    const raw = gmGet(STORAGE_KEYS.PREFS, null);
+    return {
+      keepChat: Boolean(raw && typeof raw === 'object' && raw.keepChat)
+    };
+  }
+
+  const state = {
+    active: false,
+    bootTimer: null,
+    lastHref: location.href,
+    accounts: loadAccountsState(),
+    prefs: loadPrefsState(),
+    defaultSystemPrompt: String(gmGet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, '') || ''),
+    settingsOpen: false,
+    labelEditorOpen: false,
+    resetConfirmArmed: false,
+    newChatAppliedKey: '',
+    newChatRetries: 0,
+    newChatTimer: null,
+    lastRunSettingsClickTs: 0,
+    revealTimer: null,
+    rawModeTimer: null,
+    accountCaptureDoneForHref: '',
+    syncScheduled: false,
+    syncRafId: null,
+    rawModeBusy: false,
+    userExpandedThoughts: new WeakSet(),
+    autoCollapsedThoughts: new WeakSet(),
+    modifiedCopyBtns: new Map(),
+    hiddenActionBtns: new Map(),
+    nativeRefs: {
+      modelBtn: null,
+      saveBtn: null,
+      shareBtn: null,
+      rawBtn: null,
+      moreBtn: null,
+      tokenEl: null,
+      sysPromptTa: null,
+      groundingBtn: null,
+      urlContextBtn: null,
+      thinkingSelect: null
+    }
+  };
+
+  const THEME_CSS = `
+    html[${BOOT_ATTR}="1"] body {
+      opacity: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] {
+      color-scheme: dark !important;
+      --ais-bg: #0f1012;
+      --ais-surface: #16181d;
+      --ais-surface-2: #1d2027;
+      --ais-hover: #252932;
+      --ais-border: #2a2e38;
+      --ais-border-strong: #393f4d;
+      --ais-text: #e6e8ec;
+      --ais-muted: #969da9;
+      --ais-accent: #82aaff;
+      --ais-accent-bg: rgba(130, 170, 255, 0.14);
+      --ais-danger: #f7768e;
+      --ais-ok: #73daca;
+      background: var(--ais-bg) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] body,
+    html[${SCOPE_ATTR}="1"] body *,
+    html[${SCOPE_ATTR}="1"] body *::before,
+    html[${SCOPE_ATTR}="1"] body *::after {
+      animation-duration: 0.001ms !important;
+      animation-delay: 0s !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      transition-delay: 0s !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      box-shadow: none !important;
+      scroll-behavior: auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] body {
+      background: var(--ais-bg) !important;
+      color: var(--ais-text) !important;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+      padding-top: 44px !important;
+      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      ms-navbar,
+      ms-header-root,
+      mat-sidenav,
+      .mat-drawer,
+      ms-incognito-mode-indicator,
+      ms-temporary-chat,
+      ms-compare-button,
+      button[data-test-compare],
+      ms-hallucinations-disclaimer,
+      ms-prompt-carousel,
+      ms-model-showcase,
+      ms-zero-state-showcase,
+      ms-promo-banner,
+      ms-api-key-banner,
+      ms-paid-api-key,
+      ms-get-code-button,
+      ms-history-drawer,
+      .mat-ripple-element,
+      .mdc-button__ripple,
+      .mdc-icon-button__ripple
+    ) {
+      display: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-toolbar {
+      visibility: hidden !important;
+      height: 0 !important;
+      min-height: 0 !important;
+      overflow: hidden !important;
+      pointer-events: none !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
+      position: fixed !important;
+      top: 52px !important;
+      right: 12px !important;
+      left: auto !important;
+      width: 340px !important;
+      max-height: 78vh !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+      z-index: 5 !important;
+      overflow-y: auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
+      z-index: 2147482999 !important;
+      overflow: visible !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-model-carousel, ms-model-selector, ms-model-selector-v3),
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
+      visibility: visible !important;
+      pointer-events: auto !important;
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 10px !important;
+      padding: 10px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
+      div[data-test-id="temperatureSliderContainer"],
+      ms-safety-settings,
+      .settings-item.safety-settings,
+      ms-function-calling,
+      ms-structured-output,
+      ms-code-execution,
+      [data-test-id="codeExecutionTooltip"],
+      ms-google-maps-grounding,
+      [data-test-id="mapsAsAToolTooltip"],
+      .advanced-settings
+    ) {
+      display: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-app, ms-prompt-switcher, ms-chat-session, ms-autoscroll-container) {
+      background: var(--ais-bg) !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(.chat-session-content, ms-prompt-box, .prompt-box-container) {
+      max-width: 780px !important;
+      width: 100% !important;
+      margin-inline: auto !important;
+      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-prompt-input-wrapper,
+    html[${SCOPE_ATTR}="1"] ms-prompt-box > div {
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 12px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-prompt-box textarea {
+      color: var(--ais-text) !important;
+      background: transparent !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn {
+      content-visibility: auto;
+      contain-intrinsic-size: auto 420px;
+      overflow-clip-margin: 40px;
+      contain: layout style;
+      background: transparent !important;
+      border: 1px solid transparent !important;
+      border-radius: 10px !important;
+      margin-bottom: 10px !important;
+      padding: 10px 14px !important;
+      position: relative !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn[data-turn-role="User"],
+    html[${SCOPE_ATTR}="1"] ms-chat-turn:has([data-turn-role="User"]) {
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn :is(.actions.hover-or-edit, ms-chat-turn-options) {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn:is(:hover, :focus-within) :is(.actions.hover-or-edit, ms-chat-turn-options),
+    html[${SCOPE_ATTR}="1"] ms-chat-turn :is(.actions.hover-or-edit, ms-chat-turn-options):has([aria-expanded="true"]) {
+      opacity: 1 !important;
+      pointer-events: auto !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(model-thoughts, ms-thought-chunk, ms-agent-activity-steps, ms-agent-activity-steps .natural-trace) {
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 8px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] pre,
+    html[${SCOPE_ATTR}="1"] code-block {
+      background: #12141a !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 8px !important;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn:has(textarea, [contenteditable="true"]) {
+      content-visibility: visible !important;
+      contain: none !important;
+      overflow: visible !important;
+      max-height: none !important;
+    }
+    html[${SCOPE_ATTR}="1"] ms-chat-turn :is(ms-autosize-textarea, ms-chunk-editor, .chunk-editor-main):has(textarea),
+    html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> ms-autosize-textarea),
+    html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> textarea) {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    html[${SCOPE_ATTR}="1"] ms-chat-turn ms-autosize-textarea::after {
+      max-height: none !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+    }
+    html[${SCOPE_ATTR}="1"] ms-chat-turn textarea {
+      max-height: none !important;
+      overflow-y: hidden !important;
+      overflow-x: hidden !important;
+      box-sizing: border-box !important;
+      padding-top: 6px !important;
+      padding-bottom: 18px !important;
+      resize: none !important;
+      color: var(--ais-text) !important;
+    }
+    html[${SCOPE_ATTR}="1"] ms-chat-turn [contenteditable="true"] {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-library, ms-library-table, .library-container) {
+      background: var(--ais-bg) !important;
+      color: var(--ais-text) !important;
+      max-width: 980px !important;
+      margin-inline: auto !important;
+      padding: 18px 20px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-library-table table.mat-mdc-table, ms-library table, ms-library mat-table, ms-library .mat-mdc-table) {
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 10px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-library tbody tr.mat-mdc-row, ms-library tr, ms-library mat-row, ms-library .mat-mdc-row):hover {
+      background: var(--ais-hover) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library td.cdk-column-name a.name-btn {
+      color: var(--ais-text) !important;
+      text-decoration: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(.mat-mdc-menu-panel, .mat-mdc-select-panel, .mat-mdc-dialog-surface, [role="menu"], [role="listbox"], [role="dialog"]) {
+      background: var(--ais-surface) !important;
+      color: var(--ais-text) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 8px !important;
+    }
+
+    #${UI_IDS.TOPBAR} {
+      position: fixed !important;
+      top: 0 !important;
+      left: 0 !important;
+      right: 0 !important;
+      height: 44px !important;
+      z-index: 2147483000 !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 8px !important;
+      padding: 0 12px !important;
+      background: var(--ais-bg) !important;
+      border-bottom: 1px solid var(--ais-border) !important;
+      color: var(--ais-text) !important;
+      font: 12px/1.2 Inter, system-ui, -apple-system, sans-serif !important;
+      direction: ltr !important;
+      box-sizing: border-box !important;
+      user-select: none !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-group {
+      display: flex !important;
+      align-items: center !important;
+      gap: 5px !important;
+      min-width: 0 !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-acct-strip {
+      display: flex !important;
+      align-items: center !important;
+      gap: 4px !important;
+      overflow-x: auto !important;
+      scrollbar-width: none !important;
+      max-width: 46vw !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-acct-strip::-webkit-scrollbar {
+      display: none !important;
+    }
+
+    .ais-btn {
+      appearance: none !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      gap: 4px !important;
+      height: 28px !important;
+      padding: 0 9px !important;
+      border-radius: 6px !important;
+      border: 1px solid var(--ais-border) !important;
+      background: var(--ais-surface) !important;
+      color: var(--ais-text) !important;
+      font: 500 12px/1 Inter, system-ui, sans-serif !important;
+      white-space: nowrap !important;
+      cursor: pointer !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-btn:hover:not(:disabled) {
+      background: var(--ais-hover) !important;
+      border-color: var(--ais-border-strong) !important;
+    }
+
+    .ais-btn:disabled {
+      opacity: 0.45 !important;
+      cursor: not-allowed !important;
+    }
+
+    .ais-btn[data-active="1"] {
+      background: var(--ais-accent-bg) !important;
+      border-color: var(--ais-accent) !important;
+      color: #dbe6ff !important;
+    }
+
+    .ais-btn.ais-acct-btn {
+      max-width: 112px !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      display: inline-block !important;
+      line-height: 26px !important;
+      padding: 0 8px !important;
+    }
+
+    .ais-token-pill {
+      display: inline-flex !important;
+      align-items: center !important;
+      height: 28px !important;
+      padding: 0 8px !important;
+      border-radius: 6px !important;
+      border: 1px solid var(--ais-border) !important;
+      background: var(--ais-surface) !important;
+      color: var(--ais-muted) !important;
+      font: 500 11px/1 ui-monospace, SFMono-Regular, monospace !important;
+      white-space: nowrap !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-popover {
+      position: fixed !important;
+      top: 48px !important;
+      z-index: 2147483001 !important;
+      width: 340px !important;
+      max-width: calc(100vw - 24px) !important;
+      max-height: calc(100vh - 64px) !important;
+      overflow-y: auto !important;
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 10px !important;
+      padding: 12px !important;
+      color: var(--ais-text) !important;
+      font: 12px/1.4 Inter, system-ui, sans-serif !important;
+      direction: ltr !important;
+      display: none !important;
+      flex-direction: column !important;
+      gap: 10px !important;
+      box-sizing: border-box !important;
+    }
+
+    .ais-popover[data-open="1"] {
+      display: flex !important;
+    }
+
+    #${UI_IDS.SETTINGS_POPOVER} {
+      left: 12px !important;
+    }
+
+    #${UI_IDS.LABEL_EDITOR} {
+      right: 12px !important;
+    }
+
+    .ais-pop-title {
+      font-weight: 600 !important;
+      font-size: 13px !important;
+      color: var(--ais-text) !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+    }
+
+    .ais-field {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 5px !important;
+    }
+
+    .ais-field-row {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 8px !important;
+    }
+
+    .ais-label {
+      font-size: 11px !important;
+      font-weight: 600 !important;
+      color: var(--ais-muted) !important;
+      text-transform: uppercase !important;
+      letter-spacing: 0.04em !important;
+    }
+
+    .ais-textarea {
+      width: 100% !important;
+      min-height: 92px !important;
+      max-height: 220px !important;
+      resize: vertical !important;
+      background: var(--ais-bg) !important;
+      color: var(--ais-text) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 6px !important;
+      padding: 8px !important;
+      font: 12px/1.45 Inter, system-ui, sans-serif !important;
+      box-sizing: border-box !important;
+    }
+
+    .ais-input, .ais-select {
+      width: 100% !important;
+      height: 30px !important;
+      background: var(--ais-bg) !important;
+      color: var(--ais-text) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 6px !important;
+      padding: 0 8px !important;
+      font: 12px/1.2 Inter, system-ui, sans-serif !important;
+      box-sizing: border-box !important;
+    }
+
+    .ais-divider {
+      height: 1px !important;
+      background: var(--ais-border) !important;
+      margin: 2px 0 !important;
+    }
+
+    .ais-btn-danger {
+      border-color: rgba(247, 118, 142, 0.45) !important;
+      color: var(--ais-danger) !important;
+    }
+
+    .ais-btn-danger[data-armed="1"] {
+      background: rgba(247, 118, 142, 0.16) !important;
+      border-color: var(--ais-danger) !important;
+    }
+
+    .ais-muted-note {
+      font-size: 11px !important;
+      color: var(--ais-muted) !important;
+    }
+  `;
+
+  const FIRST_LETTER_RE = /\p{L}/u;
+  const ALL_LETTERS_RE = /\p{L}/gu;
+  const RTL_LETTER_RE = /[\u05D0-\u05F2\u0620-\u064A\u066E-\u06D5\u06E5-\u06E6\u06EE-\u06EF\u06FA-\u06FC\u06FF\u0710-\u074F\u0750-\u077F\u0780-\u07B1\u07C0-\u07FA\u0800-\u082D\u0840-\u085B\u0870-\u08FF\uFB1D-\uFB4F\uFB50-\uFDFF\uFE70-\uFEFF\u{10800}-\u{10FFF}\u{1E800}-\u{1E94F}\u{1EE00}-\u{1EEFF}]/u;
+  const RTL_LETTER_GLOBAL_RE = new RegExp(RTL_LETTER_RE.source, 'gu');
+  const ARABIC_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u0870-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+  const PERSIAN_MARKER_RE = /[\u067E\u0686\u0698\u06AF\u06A9\u06CC\u06C0\u06F0-\u06F9\u200C]/;
+  const ARABIC_ONLY_RE = /[\u0629\u0643\u0649\u064A\u0660-\u0669]/;
+
+  const FONT_FAMILY_NAME = 'VazirmatnFA';
+  const ARABIC_UNICODE_RANGE = 'U+0600-06FF, U+0750-077F, U+0870-08FF, U+200C-200D, U+25CC, U+FB50-FDFF, U+FE70-FEFF';
+  const VAZIR_FONT_URLS = [
+    'https://cdn.jsdelivr.net/npm/@fontsource-variable/vazirmatn/files/vazirmatn-arabic-wght-normal.woff2',
+    'https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/variable/Vazirmatn[wght].woff2'
+  ];
+
+  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, model-response, model-thoughts, ms-thought-chunk, ms-agent-activity-steps, ms-library, ms-library-table, mat-table, mat-row, td.cdk-column-name, a.name-btn';
+  const PROMPT_COMPOSER_SELECTOR = 'ms-prompt-box, ms-prompt-input-wrapper';
+
+  const BIDI_CSS = `
+    html[${SCOPE_ATTR}="1"] :is([dir="auto"]:dir(rtl), [dir="rtl"]):not(.${UI_IGNORE_CLASS}, .${UI_IGNORE_CLASS} *):is(*, #__bidi) {
+      direction: rtl !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is([dir="auto"]:dir(ltr), [dir="ltr"]):not(.${UI_IGNORE_CLASS}, .${UI_IGNORE_CLASS} *):is(*, #__bidi) {
+      direction: ltr !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is(textarea, input, [contenteditable])[dir="auto"]:not(.${UI_IGNORE_CLASS}, .${UI_IGNORE_CLASS} *):is(*, #__bidi),
+    html[${SCOPE_ATTR}="1"] [contenteditable] :is(p, div, li, h1, h2, h3, h4, h5, h6, blockquote, pre):is(*, #__bidi),
+    html[${SCOPE_ATTR}="1"] div[dir="auto"]:not([role="button"], .text-center, [align="center"], .${UI_IGNORE_CLASS}, .${UI_IGNORE_CLASS} *):is(*, #__bidi) {
+      unicode-bidi: plaintext !important;
+      text-align: start !important;
+    }
+    html[${SCOPE_ATTR}="1"] [contenteditable][data-bidi-fa="1"] :is(p, div, li, span):not(.google-symbols, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded):is(*, #__bidi) {
+      font-family: inherit !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is(code-block, code-block .code-block-decoration):is(*, #__bidi) {
+      direction: ltr !important;
+      text-align: left !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is(pre, pre code, pre code > :is(div, span.line)):is(*, #__bidi) {
+      direction: ltr !important;
+      unicode-bidi: plaintext !important;
+      text-align: start !important;
+    }
+    html[${SCOPE_ATTR}="1"] code:is([dir="ltr"], [dir="rtl"]):not(pre code):is(*, #__bidi) {
+      unicode-bidi: isolate !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is(ul, ol)[dir="rtl"]:not(:has(> li[dir="ltr"])):is(*, #__bidi) {
+      padding-inline: 1.75em 0 !important;
+    }
+    html[${SCOPE_ATTR}="1"] :is(ul, ol):has(> li[dir="rtl"]):has(> li[dir="ltr"]):is(*, #__bidi) {
+      padding-inline: 1.75em !important;
+    }
+  `;
+
+  const IGNORED_TAGS = wordSet('SCRIPT STYLE NOSCRIPT TEMPLATE SVG CANVAS VIDEO AUDIO IFRAME MAT-ICON MJX-CONTAINER MATH MATH-BLOCK MATH-INLINE');
+  const IGNORED_CLASSES = [
+    'material-icons', 'material-symbols-outlined', 'material-symbols-rounded', 'material-symbols-sharp',
+    'google-symbols', 'google-material-icons', 'mat-icon', 'katex', 'MathJax', 'math-block', 'math-inline',
+    'cdk-visually-hidden', 'sr-only', 'ql-clipboard', UI_IGNORE_CLASS
+  ];
+  const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
+  const INLINE_CODE_TAGS = wordSet('CODE KBD SAMP VAR');
+  const BLOCK_BOUNDARY_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE PRE TABLE THEAD TBODY TFOOT TR TD TH CAPTION DIV SECTION ARTICLE ASIDE HEADER FOOTER NAV MAIN DL DT DD FIGURE FIGCAPTION DETAILS SUMMARY HR FORM FIELDSET');
+  const BLOCK_DESCENDANT_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, pre, table, div, section, article, aside, header, footer, nav, main, form, fieldset';
+  const STRUCTURAL_TEXT_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 LI UL OL BLOCKQUOTE TABLE TR TD TH CAPTION DT DD FIGCAPTION SUMMARY DETAILS LEGEND LABEL BUTTON A OPTION OPTGROUP');
+  const WRAPPER_SKIP_TAGS = wordSet('A BUTTON');
+  const NO_INSET_PRESERVE_TAGS = wordSet('UL OL LI BLOCKQUOTE TABLE TR TD TH CODE PRE');
+  const EXPLICIT_ALIGN_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 LI BLOCKQUOTE TD TH DT DD FIGCAPTION SUMMARY LABEL OPTION');
+  const CONTAINER_TAGS = wordSet('DIV SPAN SECTION ARTICLE ASIDE HEADER FOOTER NAV MAIN');
+  const PROSE_FLOW_TAGS = wordSet('P H1 H2 H3 H4 H5 H6 LI BLOCKQUOTE TD TH DT DD FIGCAPTION SUMMARY LABEL A BUTTON OPTION PRE CODE SPAN STRONG EM B I U S MARK SMALL SUB SUP');
+  const TARGET_ROLES = wordSet('heading listitem option menuitem tab tooltip status alert cell gridcell columnheader rowheader');
+  const NON_TEXT_INPUT_TYPES = wordSet('hidden checkbox radio range color file button submit reset image');
+  const SKIP_INLINE_ALIGN_TAGS = wordSet('UL OL TABLE TR OPTGROUP');
+  const INSET_PAIRS = [
+    ['padding-left', 'padding-right', 'paddingLeft', 'paddingRight'],
+    ['margin-left', 'margin-right', 'marginLeft', 'marginRight'],
+    ['left', 'right', 'left', 'right']
+  ];
+
+  const observedRoots = new Set();
+  const flipTracker = new WeakMap();
+  const origDirMap = new WeakMap();
+  const styledByScript = new WeakSet();
+  const preservedInsets = new WeakSet();
+  const trackedStyledEls = new Set();
+  const trackedFontEls = new Set();
+  const origEditorStyles = new Map();
+  const gmStyleElements = new Map();
+  const gmInjectedStyles = new Set();
+  const dirtyElements = new Set();
+  const pendingSettleNodes = new Set();
+
+  let pendingSettleFullScan = false;
+  let flushScheduled = false;
+  let flushRafId = null;
+  let flushTimerId = null;
+  let settleTimer = null;
+  let fontFallbackCss = null;
+  let fontLoadedFace = null;
+
+  function upsertStyle(root, id, cssText) {
+    if (!root || !cssText || !state.active) return;
+    const isDoc = root instanceof Document;
+    const target = isDoc ? (root.head || root.documentElement) : root;
+    if (!target) return;
+    let style = isDoc ? root.getElementById(id) : root.querySelector(`#${id}`);
+    if (!style) {
+      style = document.createElement('style');
+      style.id = id;
+      style.textContent = cssText;
+      target.appendChild(style);
+    } else if (isDoc && root.head && style.parentElement !== root.head) {
+      root.head.appendChild(style);
+    }
+    if (style.sheet) style.sheet.disabled = false;
+    if (isDoc && root.head && style.isConnected && !style.sheet && !gmInjectedStyles.has(id) && typeof GM_addStyle === 'function') {
+      const gmEl = GM_addStyle(cssText);
+      if (gmEl) gmStyleElements.set(id, gmEl);
+      gmInjectedStyles.add(id);
+    }
+  }
+
+  function removeStyleById(root, id) {
+    if (!root) return;
+    const isDoc = root instanceof Document;
+    const style = isDoc ? root.getElementById(id) : root.querySelector(`#${id}`);
+    if (style) {
+      if (style.sheet) style.sheet.disabled = true;
+      style.remove();
+    }
+    const gmEl = gmStyleElements.get(id);
+    if (gmEl) {
+      if (gmEl.sheet) gmEl.sheet.disabled = true;
+      gmEl.remove?.();
+      gmStyleElements.delete(id);
+      gmInjectedStyles.delete(id);
+    }
+  }
+
+  function injectScopedStyles(root) {
+    if (!state.active) return;
+    upsertStyle(root, STYLE_IDS.THEME, THEME_CSS);
+    upsertStyle(root, STYLE_IDS.BIDI, BIDI_CSS);
+    if (fontFallbackCss) upsertStyle(root, STYLE_IDS.FONT, fontFallbackCss);
+  }
+
+  function fetchArrayBuffer(url) {
+    return new Promise((resolve, reject) => {
+      const gmReq = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : (typeof GM !== 'undefined' && GM.xmlHttpRequest);
+      if (typeof gmReq !== 'function') return reject(new Error('GM_xmlhttpRequest unavailable'));
+      gmReq({
+        method: 'GET',
+        url,
+        responseType: 'arraybuffer',
+        onload: (res) => (res.status >= 200 && res.status < 300 && res.response ? resolve(res.response) : reject(new Error(`HTTP ${res.status}`))),
+        onerror: () => reject(new Error('Network error')),
+        ontimeout: () => reject(new Error('Timeout'))
+      });
+    });
+  }
+
+  async function loadVazirmatnFont() {
+    if (fontLoadedFace || fontFallbackCss) {
+      if (state.active) {
+        if (fontLoadedFace && document.fonts && !document.fonts.has(fontLoadedFace)) {
+          try { document.fonts.add(fontLoadedFace); } catch {}
+        }
+        if (fontFallbackCss) upsertStyle(document, STYLE_IDS.FONT, fontFallbackCss);
+      }
+      return;
+    }
+    for (const url of VAZIR_FONT_URLS) {
+      try {
+        const buffer = await fetchArrayBuffer(url);
+        try {
+          const face = new FontFace(FONT_FAMILY_NAME, buffer, {
+            style: 'normal',
+            weight: '100 900',
+            display: 'swap',
+            unicodeRange: ARABIC_UNICODE_RANGE
+          });
+          fontLoadedFace = await face.load();
+          if (state.active) document.fonts.add(fontLoadedFace);
+          return;
+        } catch {
+          const bytes = new Uint8Array(buffer);
+          let binary = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          }
+          fontFallbackCss = `
+            @font-face {
+              font-family: '${FONT_FAMILY_NAME}';
+              src: url('data:font/woff2;base64,${btoa(binary)}') format('woff2');
+              font-weight: 100 900;
+              font-style: normal;
+              font-display: swap;
+              unicode-range: ${ARABIC_UNICODE_RANGE};
+            }
+          `;
+          if (state.active) upsertStyle(document, STYLE_IDS.FONT, fontFallbackCss);
+          return;
+        }
+      } catch {}
+    }
+  }
+
+  const isPreWhitespace = (el) => el.nodeType === 1 && getComputedStyle(el).whiteSpace.startsWith('pre');
+  const isCollapsiblePreDiv = (el) => el.tagName === 'DIV' && el.children.length === 1 && el.firstElementChild.tagName === 'SPAN' && isPreWhitespace(el.firstElementChild);
+  const isPreTextHost = (el) => isPreWhitespace(el) || isCollapsiblePreDiv(el);
+  const isActiveElement = (el) => el?.nodeType === 1 && !el.closest(IGNORED_SELECTOR);
+  const isPersianString = (str) => Boolean(str && ARABIC_SCRIPT_RE.test(str) && (PERSIAN_MARKER_RE.test(str) || !ARABIC_ONLY_RE.test(str)));
+
+  function setStyles(el, styles) {
+    for (const [prop, val] of Object.entries(styles)) {
+      if (val === null) el.style.removeProperty(prop);
+      else if (el.style.getPropertyValue(prop) !== val) el.style.setProperty(prop, val, 'important');
+    }
+  }
+
+  function isIgnoredElement(el) {
+    if (el?.nodeType !== 1 || IGNORED_TAGS.has(el.tagName)) return true;
+    return el.classList.length > 0 && IGNORED_CLASSES.some((c) => el.classList.contains(c));
+  }
+
+  function hasPersianText(root) {
+    let hasArabic = false;
+    let hasArabicOnly = false;
+    const stack = [...root.childNodes].reverse();
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.nodeType === 3) {
+        if (!ARABIC_SCRIPT_RE.test(node.nodeValue)) continue;
+        hasArabic = true;
+        if (PERSIAN_MARKER_RE.test(node.nodeValue)) return true;
+        if (ARABIC_ONLY_RE.test(node.nodeValue)) hasArabicOnly = true;
+      } else if (node.nodeType === 1 && !isIgnoredElement(node)) {
+        for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]);
+      }
+    }
+    return hasArabic && !hasArabicOnly;
+  }
+
+  function applyPersianFont(el, shouldApply) {
+    const hasOverride = el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME);
+    if (!shouldApply) {
+      if (hasOverride) el.style.removeProperty('font-family');
+      if (el.hasAttribute('data-bidi-fa')) el.removeAttribute('data-bidi-fa');
+      trackedFontEls.delete(el);
+      return;
+    }
+    trackedFontEls.add(el);
+    if (el.isContentEditable && el.getAttribute('data-bidi-fa') !== '1') el.setAttribute('data-bidi-fa', '1');
+    if (hasOverride) return;
+    const computed = getComputedStyle(el).fontFamily;
+    if (computed?.includes(FONT_FAMILY_NAME)) return;
+    el.style.setProperty('font-family', `'${FONT_FAMILY_NAME}', ${computed?.trim() || 'sans-serif'}`, 'important');
+  }
+
+  function getDirectTextInfo(el) {
+    let hasText = false;
+    let hasNewline = false;
+    for (let c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType !== 3) continue;
+      if (/\S/.test(c.nodeValue)) hasText = true;
+      if (c.nodeValue.includes('\n')) hasNewline = true;
+    }
+    return { hasText, hasNewline };
+  }
+
+  const createDirState = () => ({ firstDir: null, codeFallback: null, rtl: 0, ltr: 0 });
+
+  function analyzeText(text, inCode, dirState) {
+    if (!text || (!inCode && dirState.firstDir === 'rtl')) return;
+    const first = FIRST_LETTER_RE.exec(text);
+    if (!first) return;
+    if (inCode) {
+      if (!dirState.firstDir && !dirState.codeFallback) dirState.codeFallback = RTL_LETTER_RE.test(first[0]) ? 'rtl' : 'ltr';
+      return;
+    }
+    if (!dirState.firstDir) {
+      dirState.firstDir = RTL_LETTER_RE.test(first[0]) ? 'rtl' : 'ltr';
+      if (dirState.firstDir === 'rtl') return;
+    }
+    const total = text.match(ALL_LETTERS_RE)?.length || 0;
+    if (!total) return;
+    const rtl = RTL_LETTER_RE.test(text) ? (text.match(RTL_LETTER_GLOBAL_RE)?.length || 0) : 0;
+    dirState.rtl += rtl;
+    dirState.ltr += total - rtl;
+  }
+
+  function resolveDir(dirState) {
+    if (dirState.firstDir === 'rtl') return 'rtl';
+    if (dirState.firstDir === 'ltr') return dirState.rtl >= 2 && dirState.rtl >= dirState.ltr ? 'rtl' : 'ltr';
+    return dirState.codeFallback;
+  }
+
+  function walkChildren(parent, inCode, fn) {
+    for (let c = parent.firstChild; c; c = c.nextSibling) {
+      const res = fn(c, inCode);
+      if (res !== undefined) return res;
+    }
+  }
+
+  function walkTextSegments(root, { checkPreWs, descendBlocks, onText, onBreak }) {
+    function walk(node, inCode) {
+      if (node.nodeType === 3) {
+        if (!node.nodeValue.includes('\n') || !checkPreWs()) return onText(node.nodeValue, inCode);
+        const parts = node.nodeValue.split('\n');
+        for (let i = 0; i < parts.length; i++) {
+          const stop = onText(parts[i], inCode);
+          if (stop !== undefined) return stop;
+          if (i < parts.length - 1) {
+            const br = onBreak();
+            if (br !== undefined) return br;
+          }
+        }
+        return;
+      }
+      if (node.nodeType !== 1 || isIgnoredElement(node)) return;
+      if (node.tagName === 'BR') return onBreak();
+      if (BLOCK_BOUNDARY_TAGS.has(node.tagName)) {
+        return descendBlocks ? (onBreak() ?? walkChildren(node, inCode, walk) ?? onBreak()) : undefined;
+      }
+      return walkChildren(node, inCode || INLINE_CODE_TAGS.has(node.tagName), walk);
+    }
+    return walkChildren(root, false, walk);
+  }
+
+  function getFirstStrongDirection(root) {
+    let preWs = null;
+    let dirState = createDirState();
+    const flush = () => {
+      const dir = resolveDir(dirState);
+      if (dir) return dir;
+      dirState = createDirState();
+    };
+    return walkTextSegments(root, {
+      checkPreWs: () => (preWs ??= isPreTextHost(root)),
+      descendBlocks: true,
+      onText: (text, inCode) => {
+        analyzeText(text, inCode, dirState);
+        if (dirState.firstDir === 'rtl') return 'rtl';
+      },
+      onBreak: flush
+    }) ?? resolveDir(dirState);
+  }
+
+  function hasMixedLines(el) {
+    const hasBr = el.querySelector('br') !== null;
+    const preWs = el.textContent.includes('\n') && isPreTextHost(el);
+    if (!hasBr && !preWs) return false;
+    let dirState = createDirState();
+    let hasRtl = false;
+    let hasLtr = false;
+    const finishLine = () => {
+      const dir = resolveDir(dirState);
+      dirState = createDirState();
+      if (dir === 'rtl') hasRtl = true;
+      else if (dir === 'ltr') hasLtr = true;
+      if (hasRtl && hasLtr) return true;
+    };
+    return Boolean(walkTextSegments(el, {
+      checkPreWs: () => preWs,
+      descendBlocks: false,
+      onText: (text, inCode) => { analyzeText(text, inCode, dirState); },
+      onBreak: finishLine
+    }) || finishLine());
+  }
+
+  function collectLinesFromNode(node, preWs, lines) {
+    if (node.nodeType === 3) {
+      if (!preWs || !node.nodeValue.includes('\n')) return lines.at(-1).push(node);
+      node.nodeValue.split('\n').forEach((part, idx, arr) => {
+        if (part) lines.at(-1).push(document.createTextNode(part));
+        if (idx < arr.length - 1) lines.push([]);
+      });
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.tagName === 'BR') return lines.push([]);
+    if (isIgnoredElement(node) || (!node.querySelector('br') && !(preWs && node.textContent.includes('\n')))) {
+      return lines.at(-1).push(node);
+    }
+    const subLines = [[]];
+    for (const child of [...node.childNodes]) {
+      if (child.nodeType !== 8) collectLinesFromNode(child, preWs, subLines);
+    }
+    subLines.forEach((sub, idx) => {
+      if (sub.length) {
+        const clone = node.cloneNode(false);
+        clone.append(...sub);
+        lines.at(-1).push(clone);
+      }
+      if (idx < subLines.length - 1) lines.push([]);
+    });
+  }
+
+  const lineHasVisibleContent = (seg) => seg.some((n) => n.nodeType === 1 || (n.nodeType === 3 && /\S/.test(n.nodeValue)));
+
+  function splitMixedLines(el, fallbackDir) {
+    if (!el.closest(CHAT_CONTENT_SELECTOR)) return false;
+    if (el.querySelector('[data-bidi-line]')) return true;
+    if (!hasMixedLines(el)) return false;
+    const preWs = isPreWhitespace(el);
+    const lines = [[]];
+    for (const child of [...el.childNodes]) {
+      if (child.nodeType !== 8) collectLinesFromNode(child, preWs, lines);
+    }
+    const firstNonEmpty = lines.findIndex(lineHasVisibleContent);
+    const lastNonEmpty = lines.findLastIndex(lineHasVisibleContent);
+    if (firstNonEmpty === -1 || firstNonEmpty === lastNonEmpty) return false;
+
+    const fragment = document.createDocumentFragment();
+    for (let i = firstNonEmpty; i <= lastNonEmpty; i++) {
+      const seg = lines[i];
+      if (!lineHasVisibleContent(seg)) {
+        fragment.append(document.createElement('br'));
+        continue;
+      }
+      const lineSpan = document.createElement('span');
+      lineSpan.setAttribute('data-bidi-line', '1');
+      lineSpan.append(...seg);
+      const lineDir = getFirstStrongDirection(lineSpan) || fallbackDir || 'ltr';
+      lineSpan.setAttribute('dir', lineDir);
+      setStyles(
+        lineSpan,
+        el.tagName === 'LI' && i === firstNonEmpty
+          ? { display: 'inline', 'unicode-bidi': 'normal' }
+          : { display: 'block', direction: lineDir, 'text-align': lineDir === 'rtl' ? 'right' : 'left', 'unicode-bidi': 'normal' }
+      );
+      applyPersianFont(lineSpan, hasPersianText(lineSpan));
+      fragment.append(lineSpan);
+    }
+    for (const child of [...el.childNodes]) {
+      if (child.nodeType !== 8) child.remove();
+    }
+    el.append(fragment);
+    return true;
+  }
+
+  function unwrapMixedLines(el) {
+    const spans = [...el.querySelectorAll(':scope > span[data-bidi-line="1"]')];
+    if (!spans.length) return;
+    const preWs = isPreWhitespace(el);
+    for (const span of spans) {
+      const next = span.nextSibling;
+      const frag = document.createDocumentFragment();
+      while (span.firstChild) frag.appendChild(span.firstChild);
+      const needBreak = next && !(next.nodeType === 1 && next.tagName === 'BR') && next.nodeType !== 8;
+      if (needBreak) frag.appendChild(preWs ? document.createTextNode('\n') : document.createElement('br'));
+      span.replaceWith(frag);
+    }
+  }
+
+  function isIntentionallyCentered(el) {
+    if (el.getAttribute('align') === 'center' || el.classList?.contains('text-center')) return true;
+    if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') return !el.classList?.contains('text-left');
+    return !EXPLICIT_ALIGN_TAGS.has(el.tagName) && getComputedStyle(el).textAlign === 'center';
+  }
+
+  function clearPreservedInsets(el) {
+    if (!preservedInsets.has(el)) return;
+    for (const [propA, propB] of INSET_PAIRS) {
+      el.style.removeProperty(propA);
+      el.style.removeProperty(propB);
+    }
+    preservedInsets.delete(el);
+  }
+
+  function applyRtlPreservingLogicalInsets(el) {
+    const parent = el.parentElement;
+    if (!parent || getComputedStyle(parent).direction !== 'ltr') {
+      clearPreservedInsets(el);
+      setStyles(el, { direction: 'rtl' });
+      return;
+    }
+    clearPreservedInsets(el);
+    el.style.setProperty('direction', 'ltr', 'important');
+    const before = getComputedStyle(el);
+    const isPos = before.position === 'absolute' || before.position === 'fixed';
+    const measured = INSET_PAIRS.slice(0, isPos ? 3 : 2)
+      .map(([pA, pB, cA, cB]) => [pA, pB, cA, cB, before[cA], before[cB]])
+      .filter(([, , , , vA, vB]) => vA !== vB);
+
+    el.style.setProperty('direction', 'rtl', 'important');
+    if (!measured.length) return;
+    const after = getComputedStyle(el);
+    let locked = false;
+    for (const [pA, pB, cA, cB, vA, vB] of measured) {
+      if (after[cA] === vB && after[cB] === vA) {
+        el.style.setProperty(pA, vA, 'important');
+        el.style.setProperty(pB, vB, 'important');
+        locked = true;
+      }
+    }
+    if (locked) preservedInsets.add(el);
+  }
+
+  function applyDirectionStyles(el, targetDir, allowSplit = false) {
+    if (targetDir === 'rtl' || targetDir === 'ltr') {
+      if (targetDir === 'rtl' && !NO_INSET_PRESERVE_TAGS.has(el.tagName) && !el.closest(CHAT_CONTENT_SELECTOR)) {
+        if (el.style.getPropertyValue('direction') !== 'rtl' || (allowSplit && !preservedInsets.has(el))) {
+          applyRtlPreservingLogicalInsets(el);
+        }
+      } else {
+        clearPreservedInsets(el);
+        setStyles(el, { direction: targetDir });
+      }
+      const tag = el.tagName;
+      if (tag === 'CODE') {
+        setStyles(el, { 'unicode-bidi': 'isolate' });
+      } else if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) {
+        if (allowSplit && EXPLICIT_ALIGN_TAGS.has(tag) && splitMixedLines(el, targetDir)) {
+          styledByScript.add(el);
+          trackedStyledEls.add(el);
+          return;
+        }
+        const hasBreaks = el.querySelector('br') !== null || (el.textContent.includes('\n') && isPreTextHost(el));
+        setStyles(el, { 'unicode-bidi': hasBreaks ? 'plaintext' : 'normal' });
+        if (!isIntentionallyCentered(el)) {
+          const align = hasBreaks && !el.closest(CHAT_CONTENT_SELECTOR) && hasMixedLines(el)
+            ? 'start'
+            : (targetDir === 'rtl' ? 'right' : 'left');
+          setStyles(el, { 'text-align': align });
+        }
+      }
+      styledByScript.add(el);
+      trackedStyledEls.add(el);
+    } else if (styledByScript.has(el)) {
+      clearPreservedInsets(el);
+      setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
+      styledByScript.delete(el);
+      trackedStyledEls.delete(el);
+    }
+  }
+
+  function safeSetDir(el, targetDir, applyInlineStyles = true, allowSplit = false) {
+    if (!origDirMap.has(el)) {
+      origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
+    }
+    const current = el.getAttribute('dir');
+    if (targetDir === null) {
+      if (current === 'rtl' || current === 'auto') el.removeAttribute('dir');
+      if (applyInlineStyles) applyDirectionStyles(el, null, false);
+      trackedStyledEls.add(el);
+      return;
+    }
+    if (current !== targetDir) {
+      const now = performance.now();
+      const record = flipTracker.get(el);
+      if (record && now - record.ts < 500) {
+        if (record.count >= 12) return;
+        record.count += 1;
+      } else {
+        flipTracker.set(el, { count: 1, ts: now });
+      }
+      el.setAttribute('dir', targetDir);
+    }
+    trackedStyledEls.add(el);
+    if (applyInlineStyles) applyDirectionStyles(el, targetDir, allowSplit);
+  }
+
+  const isTurnEditorTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest('ms-chat-turn') && !el.closest(PROMPT_COMPOSER_SELECTOR);
+
+  function syncTurnEditorTextarea(ta) {
+    if (!state.active || !isTurnEditorTextarea(ta) || !ta.isConnected) return;
+    if (!origEditorStyles.has(ta)) {
+      origEditorStyles.set(ta, {
+        height: ta.style.getPropertyValue('height'),
+        heightPrio: ta.style.getPropertyPriority('height'),
+        maxHeight: ta.style.getPropertyValue('max-height'),
+        maxHeightPrio: ta.style.getPropertyPriority('max-height'),
+        overflowY: ta.style.getPropertyValue('overflow-y'),
+        overflowYPrio: ta.style.getPropertyPriority('overflow-y')
+      });
+    }
+    ta.style.setProperty('max-height', 'none', 'important');
+    ta.style.setProperty('overflow-y', 'hidden', 'important');
+    ta.style.setProperty('height', 'auto', 'important');
+    const needed = Math.max(ta.scrollHeight + 8, 48);
+    ta.style.setProperty('height', `${needed}px`, 'important');
+    if (ta.scrollTop !== 0) ta.scrollTop = 0;
+  }
+
+  function syncAllTurnEditors() {
+    if (!state.active) return;
+    for (const ta of document.querySelectorAll('ms-chat-turn textarea')) {
+      syncTurnEditorTextarea(ta);
+    }
+  }
+
+  function revertAllTurnEditors() {
+    for (const [ta, orig] of [...origEditorStyles.entries()]) {
+      if (ta?.isConnected) {
+        const restore = (prop, val, prio) => {
+          if (val) ta.style.setProperty(prop, val, prio || '');
+          else ta.style.removeProperty(prop);
+        };
+        restore('height', orig.height, orig.heightPrio);
+        restore('max-height', orig.maxHeight, orig.maxHeightPrio);
+        restore('overflow-y', orig.overflowY, orig.overflowYPrio);
+      }
+      origEditorStyles.delete(ta);
+    }
+  }
+
+  function processElement(el, allowSplit = false) {
+    if (!state.active) return;
+    if (el?.nodeType !== 1 || !el.isConnected || el.hasAttribute('data-bidi-line')) return;
+    if (isIgnoredElement(el) || !isActiveElement(el)) return;
+
+    const tag = el.tagName;
+    if (el.isContentEditable) {
+      if (!el.parentElement?.isContentEditable) {
+        safeSetDir(el, 'auto', false);
+        applyPersianFont(el, hasPersianText(el));
+      }
+      return;
+    }
+    if (tag === 'TEXTAREA' || tag === 'INPUT') {
+      if (tag === 'TEXTAREA' || !NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase())) {
+        safeSetDir(el, 'auto', false);
+        applyPersianFont(el, isPersianString(el.value));
+        if (tag === 'TEXTAREA') syncTurnEditorTextarea(el);
+      }
+      return;
+    }
+    if (tag === 'PRE') {
+      if (!origDirMap.has(el)) origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
+      if (el.hasAttribute('dir')) el.removeAttribute('dir');
+      trackedStyledEls.add(el);
+      const persian = hasPersianText(el);
+      applyPersianFont(el, persian);
+      const codeEl = el.querySelector('code');
+      if (codeEl) applyPersianFont(codeEl, persian);
+      return;
+    }
+    if (el.closest('pre')) return;
+    if (tag === 'CODE' || tag === 'SELECT') {
+      const ref = tag === 'SELECT' ? (el.selectedOptions?.[0] || el) : el;
+      safeSetDir(el, getFirstStrongDirection(ref), true);
+      applyPersianFont(el, hasPersianText(ref));
+      return;
+    }
+
+    const role = el.getAttribute('role');
+    if (STRUCTURAL_TEXT_TAGS.has(tag) || (role && TARGET_ROLES.has(role))) {
+      const isWrapper = WRAPPER_SKIP_TAGS.has(tag) || (!STRUCTURAL_TEXT_TAGS.has(tag) && !el.closest(CHAT_CONTENT_SELECTOR));
+      if (isWrapper && !getDirectTextInfo(el).hasText && el.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
+        if (styledByScript.has(el)) safeSetDir(el, null, true);
+        return;
+      }
+      safeSetDir(el, getFirstStrongDirection(el), true, allowSplit);
+      if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) applyPersianFont(el, hasPersianText(el));
+      return;
+    }
+    if (CONTAINER_TAGS.has(tag)) {
+      const info = getDirectTextInfo(el);
+      if (tag === 'SPAN') {
+        if (el.parentElement && PROSE_FLOW_TAGS.has(el.parentElement.tagName)) return;
+        if (!info.hasText) return;
+      } else if (!info.hasText && el.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
+        return;
+      }
+      if (tag === 'DIV' && info.hasNewline) safeSetDir(el, 'auto', false);
+      else safeSetDir(el, getFirstStrongDirection(el), true, allowSplit);
+      applyPersianFont(el, hasPersianText(el));
+    }
+  }
+
+  function scanSubtree(root, allowSplit = false) {
+    if (!root || !state.active) return;
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.nodeType === 1) {
+        if (isIgnoredElement(node) || node.hasAttribute('data-bidi-line')) continue;
+        processElement(node, allowSplit);
+        if (node.shadowRoot && !observedRoots.has(node.shadowRoot)) observeRoot(node.shadowRoot);
+        if (node.isContentEditable || node.tagName === 'PRE') continue;
+      } else if (!(node instanceof ShadowRoot || node instanceof DocumentFragment)) {
+        continue;
+      }
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+
+  function revertAllBidiAndFonts() {
+    for (const root of observedRoots) {
+      removeStyleById(root, STYLE_IDS.THEME);
+      removeStyleById(root, STYLE_IDS.BIDI);
+      removeStyleById(root, STYLE_IDS.FONT);
+    }
+    if (fontLoadedFace && document.fonts && document.fonts.has(fontLoadedFace)) {
+      try { document.fonts.delete(fontLoadedFace); } catch {}
+    }
+
+    for (const el of [...trackedStyledEls]) {
+      if (!el?.isConnected) {
+        trackedStyledEls.delete(el);
+        continue;
+      }
+      unwrapMixedLines(el);
+      clearPreservedInsets(el);
+      if (styledByScript.has(el)) {
+        setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
+        styledByScript.delete(el);
+      }
+      if (origDirMap.has(el)) {
+        const orig = origDirMap.get(el);
+        if (orig === null) el.removeAttribute('dir');
+        else el.setAttribute('dir', orig);
+        origDirMap.delete(el);
+      }
+      trackedStyledEls.delete(el);
+    }
+
+    for (const el of [...trackedFontEls]) {
+      if (el?.isConnected) {
+        if (el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME)) {
+          el.style.removeProperty('font-family');
+        }
+        el.removeAttribute('data-bidi-fa');
+      }
+      trackedFontEls.delete(el);
+    }
+    for (const el of document.querySelectorAll('[data-bidi-fa]')) el.removeAttribute('data-bidi-fa');
+    dirtyElements.clear();
+    pendingSettleNodes.clear();
+    pendingSettleFullScan = false;
+    flushScheduled = false;
+    if (flushRafId !== null) cancelAnimationFrame(flushRafId);
+    flushRafId = null;
+    clearTimeout(flushTimerId);
+    flushTimerId = null;
+    clearTimeout(settleTimer);
+    settleTimer = null;
+  }
+
+  function queueWithAncestors(el) {
+    if (!state.active) return;
+    for (let curr = el, depth = 0; curr?.nodeType === 1 && depth < 10; curr = curr.parentElement, depth++) {
+      if (curr.tagName === 'BODY' || curr.tagName === 'HTML') break;
+      dirtyElements.add(curr);
+    }
+  }
+
+  function scheduleSettleScan(full = false, targetNode = null) {
+    if (!state.active) return;
+    if (full) pendingSettleFullScan = true;
+    else if (targetNode?.nodeType === 1) pendingSettleNodes.add(targetNode);
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      if (!state.active) return;
+      injectScopedStyles(document);
+      const doFull = pendingSettleFullScan || pendingSettleNodes.size > 25;
+      const nodes = [...pendingSettleNodes];
+      pendingSettleFullScan = false;
+      pendingSettleNodes.clear();
+      if (doFull) {
+        if (document.body) scanSubtree(document.body, true);
+        return;
+      }
+      for (const node of nodes) {
+        if (node.isConnected && !isIgnoredElement(node) && isActiveElement(node)) scanSubtree(node, true);
+      }
+    }, 250);
+  }
+
+  function scheduleFlush() {
+    if (flushScheduled || !state.active) return;
+    flushScheduled = true;
+    const flush = () => {
+      flushScheduled = false;
+      flushRafId = null;
+      flushTimerId = null;
+      if (!state.active) {
+        dirtyElements.clear();
+        return;
+      }
+      const batch = [...dirtyElements];
+      dirtyElements.clear();
+      for (const el of batch) processElement(el, false);
+    };
+    if (document.hidden) flushTimerId = setTimeout(flush, 50);
+    else flushRafId = requestAnimationFrame(flush);
+  }
+
+  function getLabel(el) {
+    if (!el) return '';
+    return [
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('title') || '',
+      el.getAttribute('mattooltip') || '',
+      el.textContent || ''
+    ].join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function isElementUsable(el) {
+    if (!el || !el.isConnected) return false;
+    return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  }
+
+  function setNativeInputValue(el, value) {
+    if (!el) return false;
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') desc.set.call(el, value);
+      else el.value = value;
+    } catch {
+      el.value = value;
+    }
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value }));
+    } catch {
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+
+  function isSwitchChecked(btn) {
+    if (!btn) return null;
+    if (btn.tagName === 'INPUT') return Boolean(btn.checked);
+    const aria = btn.getAttribute('aria-checked');
+    if (aria === 'true') return true;
+    if (aria === 'false') return false;
+    const innerInput = btn.querySelector('input[type="checkbox"], button[role="switch"]');
+    if (innerInput && innerInput !== btn) return isSwitchChecked(innerInput);
+    if (btn.classList.contains('mdc-switch--selected') || btn.classList.contains('mat-mdc-slide-toggle-checked')) return true;
+    return false;
+  }
+
+  function normalizeSwitchControl(el) {
+    if (!el) return null;
+    if (el.matches('button[role="switch"], input[type="checkbox"]')) return el;
+    const inner = el.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]');
+    if (inner) return inner;
+    const item = el.closest('.settings-item, mat-list-item, .setting-row, div, section');
+    return item ? item.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]') : null;
+  }
+
+  function findToolSwitch(primarySelector, keywords, excludeKeywords = []) {
+    const scope = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel') || document.body;
+    if (!scope) return null;
+
+    if (primarySelector) {
+      for (const hit of scope.querySelectorAll(primarySelector)) {
+        const ctrl = normalizeSwitchControl(hit);
+        if (ctrl) return ctrl;
+      }
+    }
+
+    for (const row of scope.querySelectorAll('button[role="switch"], mat-slide-toggle, [role="switch"]')) {
+      if (row.closest('ms-google-maps-grounding, [data-test-id="mapsAsAToolTooltip"]')) continue;
+      const container = row.closest('.settings-item, mat-list-item, .setting-row, div, section') || row.parentElement;
+      const text = getLabel(container || row);
+      if (excludeKeywords.some((ex) => text.includes(ex))) continue;
+      if (keywords.some((kw) => text.includes(kw))) {
+        return normalizeSwitchControl(row) || row;
+      }
+    }
+    return null;
+  }
+
+  function isRunSettingsMounted() {
+    const panel = document.querySelector('ms-run-settings, ms-prompt-run-settings');
+    if (!panel || !panel.isConnected) return false;
+    const rect = panel.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function ensureRunSettingsMounted() {
+    if (isRunSettingsMounted()) return true;
+    const now = performance.now();
+    if (now - state.lastRunSettingsClickTs < 350) return false;
+
+    const toggleBtn =
+      document.querySelector('button[aria-label="Toggle run settings panel"], button[aria-label*="run settings" i]') ||
+      [...document.querySelectorAll('ms-toolbar button, ms-header-root button, button')].find((b) => {
+        if (b.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`)) return false;
+        const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
+        return icon === 'tune';
+      });
+    if (toggleBtn && isElementUsable(toggleBtn)) {
+      state.lastRunSettingsClickTs = now;
+      toggleBtn.click();
+      return isRunSettingsMounted();
+    }
+    return false;
+  }
+
+  function getThinkingDisplayText(ctrl) {
+    if (!ctrl) return '';
+    const valueNode = ctrl.querySelector('.mat-mdc-select-value-text, .mat-mdc-select-min-line, [class*="select-value"]');
+    const raw = valueNode ? valueNode.textContent : ctrl.textContent;
+    return (raw || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function findToolbarOrMenuControls() {
+    const refs = state.nativeRefs;
+    const toolbar = document.querySelector('ms-toolbar');
+    const header = document.querySelector('ms-header-root');
+    const runSettings = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel');
+
+    refs.modelBtn =
+      document.querySelector('ms-model-selector button, ms-model-selector-v3 button, button.model-selector-card') ||
+      (runSettings ? [...runSettings.querySelectorAll('button')].find((b) => /\bgemini\b|\bmodel\b/i.test(getLabel(b)) && !b.closest(`#${UI_IDS.TOPBAR}`)) : null) ||
+      null;
+
+    const toolbarBtns = [
+      ...(toolbar ? toolbar.querySelectorAll('button, a[role="button"]') : []),
+      ...(header ? header.querySelectorAll('button, a[role="button"]') : [])
+    ];
+    refs.saveBtn = toolbarBtns.find((b) => /\bsave\b/.test(getLabel(b))) || null;
+    refs.shareBtn = toolbarBtns.find((b) => /\bshare\b/.test(getLabel(b))) || null;
+    refs.rawBtn =
+      document.querySelector('button[data-test-raw-mode]') ||
+      (toolbar ? [...toolbar.querySelectorAll('button')].find((b) => /\braw\s*mode\b/.test(getLabel(b))) : null) ||
+      null;
+    refs.moreBtn = toolbar
+      ? toolbar.querySelector('button[iconname="more_vert"], button[aria-label="View more actions"], button[aria-label*="more actions" i]')
+      : null;
+
+    const tokenCandidates = document.querySelectorAll('ms-token-count span, ms-token-count h3.v3-font-body, ms-token-count, [class*="token-count"]');
+    refs.tokenEl = [...tokenCandidates].find((elNode) => (
+      !elNode.closest(`ms-chat-bottom-overlay, #${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`) &&
+      elNode.textContent.trim().length > 0
+    )) || null;
+
+    refs.sysPromptTa =
+      document.querySelector('ms-system-instructions-panel textarea, ms-system-instructions textarea, textarea[aria-label*="system instructions" i]') ||
+      null;
+
+    refs.groundingBtn = findToolSwitch(
+      '[data-test-id="searchAsAToolTooltip"]',
+      ['grounding with google', 'google search', 'search as a tool'],
+      ['google maps', 'maps']
+    );
+
+    refs.urlContextBtn = findToolSwitch(
+      'ms-browse-as-a-tool, [data-test-id="browseAsAToolTooltip"], [data-test-id*="urlContext" i]',
+      ['url context', 'browse the url', 'browse as a tool'],
+      ['google maps']
+    );
+
+    refs.thinkingSelect =
+      document.querySelector(
+        'ms-thinking-level-setting mat-select, ms-thinking-level-setting [role="combobox"], ms-thinking-level-setting button, ' +
+        'ms-thinking-budget-setting mat-select, ms-thinking-budget-setting [role="combobox"], ms-thinking-budget-setting button'
+      ) || null;
+  }
+
+  function ensureSystemPromptTextarea() {
+    ensureRunSettingsMounted();
+    findToolbarOrMenuControls();
+    if (state.nativeRefs.sysPromptTa) return state.nativeRefs.sysPromptTa;
+    const trigger = document.querySelector(
+      'ms-system-instructions-panel button, ms-system-instructions button, ms-system-instructions-panel [role="button"], button[aria-label*="system instructions" i]'
+    );
+    if (trigger && isElementUsable(trigger)) trigger.click();
+    return document.querySelector('ms-system-instructions-panel textarea, ms-system-instructions textarea, textarea[aria-label*="system instructions" i]');
+  }
+
+  function hasOpenCdkOverlay() {
+    const container = document.querySelector('.cdk-overlay-container');
+    if (!container) return false;
+    for (const pane of container.querySelectorAll('.cdk-overlay-pane')) {
+      if (pane.childElementCount === 0) continue;
+      const rect = pane.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return true;
+    }
+    return false;
+  }
+
+  function clearRevealMode() {
+    clearTimeout(state.revealTimer);
+    state.revealTimer = null;
+    document.documentElement?.removeAttribute(REVEAL_ATTR);
+  }
+
+  function openNativeControlWithRevealFallback(ctrl, revealType) {
+    if (!ctrl || !isElementUsable(ctrl)) return;
+    clearRevealMode();
+    ctrl.click();
+    state.revealTimer = setTimeout(() => {
+      state.revealTimer = null;
+      if (!state.active) return;
+      if (!hasOpenCdkOverlay()) {
+        document.documentElement?.setAttribute(REVEAL_ATTR, revealType);
+      }
+    }, 80);
+  }
+
+  function processThinkingBlocks() {
+    for (const block of document.querySelectorAll('model-thoughts, ms-thought-chunk, ms-agent-activity-steps')) {
+      if (state.autoCollapsedThoughts.has(block) || state.userExpandedThoughts.has(block)) continue;
+      const expandHeader = block.querySelector('mat-expansion-panel-header[aria-expanded="true"], button[aria-expanded="true"], .natural-trace [aria-expanded="true"]');
+      if (expandHeader) {
+        state.autoCollapsedThoughts.add(block);
+        expandHeader.click();
+      } else if (block.querySelector('mat-expansion-panel-header[aria-expanded="false"], button[aria-expanded="false"], .natural-trace [aria-expanded="false"]')) {
+        state.autoCollapsedThoughts.add(block);
+      }
+    }
+  }
+
+  function processTurnActionLabels() {
+    const items = document.querySelectorAll(
+      '.actions.hover-or-edit button, ms-chat-turn-options button, .cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]'
+    );
+    for (const item of items) {
+      const txt = (item.textContent || '').trim().toLowerCase();
+      if (txt === 'copy as text' || txt.includes('copy as text')) {
+        if (!state.hiddenActionBtns.has(item)) {
+          state.hiddenActionBtns.set(item, {
+            display: item.style.getPropertyValue('display'),
+            prio: item.style.getPropertyPriority('display')
+          });
+        }
+        item.style.setProperty('display', 'none', 'important');
+        continue;
+      }
+      const ariaLower = (item.getAttribute('aria-label') || '').toLowerCase();
+      if (!state.modifiedCopyBtns.has(item) && (txt.includes('copy as markdown') || ariaLower.includes('copy as markdown'))) {
+        const labelSpan = item.querySelector('.mdc-list-item__primary-text, .mat-mdc-menu-item-text, span:not(.mat-icon)');
+        state.modifiedCopyBtns.set(item, {
+          hadAriaLabel: item.hasAttribute('aria-label'),
+          ariaLabel: item.getAttribute('aria-label'),
+          hadTitle: item.hasAttribute('title'),
+          title: item.getAttribute('title'),
+          span: labelSpan || null,
+          spanText: labelSpan ? labelSpan.textContent : null
+        });
+        item.setAttribute('aria-label', 'Copy');
+        item.setAttribute('title', 'Copy');
+        if (labelSpan && /copy as markdown/i.test(labelSpan.textContent || '')) {
+          labelSpan.textContent = 'Copy';
+        }
+      }
+    }
+  }
+
+  function restoreTurnActionLabels() {
+    for (const [item, orig] of state.hiddenActionBtns.entries()) {
+      if (item?.isConnected) {
+        if (orig.display) item.style.setProperty('display', orig.display, orig.prio || '');
+        else item.style.removeProperty('display');
+      }
+    }
+    state.hiddenActionBtns.clear();
+
+    for (const [item, orig] of state.modifiedCopyBtns.entries()) {
+      if (item?.isConnected) {
+        if (orig.hadAriaLabel) item.setAttribute('aria-label', orig.ariaLabel);
+        else item.removeAttribute('aria-label');
+        if (orig.hadTitle) item.setAttribute('title', orig.title);
+        else item.removeAttribute('title');
+        if (orig.span && orig.span.isConnected && orig.spanText !== null) {
+          orig.span.textContent = orig.spanText;
+        }
+      }
+    }
+    state.modifiedCopyBtns.clear();
+  }
+
+  let heightResetTimer = null;
+  function resetPromptHeightIfEmpty() {
+    if (!state.active) return;
+    for (const elNode of document.querySelectorAll('ms-prompt-box textarea, ms-prompt-input-wrapper textarea, textarea[formcontrolname="promptText"]')) {
+      if (elNode.value !== '') continue;
+      const h = parseFloat(elNode.style.height);
+      const minH = parseFloat(elNode.style.minHeight) || 21;
+      if (!Number.isNaN(h) && h > minH + 4) elNode.style.height = elNode.style.minHeight || 'auto';
+    }
+  }
+  function schedulePromptHeightReset() {
+    if (!state.active) return;
+    requestAnimationFrame(resetPromptHeightIfEmpty);
+    clearTimeout(heightResetTimer);
+    heightResetTimer = setTimeout(() => {
+      heightResetTimer = null;
+      resetPromptHeightIfEmpty();
+    }, 120);
+  }
+
+  const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+
+  function getSlotDisplayLabel(slot) {
+    const entry = state.accounts[String(slot)];
+    if (entry?.custom?.trim()) return entry.custom.trim();
+    if (entry?.captured?.trim()) return entry.captured.trim();
+    return `Account ${slot + 1}`;
+  }
+
+  function tryCaptureActiveAccountLabel() {
+    if (!state.active || state.accountCaptureDoneForHref === location.href) return;
+    const slot = getActiveSlot();
+    const candidates = document.querySelectorAll(
+      'ms-header-root button[aria-label*="@"], ms-header-root img[alt*="@"], ms-header-root [data-test-id*="account" i], ' +
+      'ms-navbar button[aria-label*="@"], ms-navbar [class*="email"], ms-navbar [class*="account"], ms-navbar button[aria-label*="Google Account" i]'
+    );
+    let captured = '';
+    for (const elNode of candidates) {
+      if (elNode.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box, ms-library, .cdk-overlay-container`)) {
+        continue;
+      }
+      const raw = [elNode.getAttribute('aria-label'), elNode.getAttribute('alt'), elNode.getAttribute('title'), elNode.textContent]
+        .filter(Boolean)
+        .join(' ');
+      const emailMatch = EMAIL_RE.exec(raw);
+      if (emailMatch) {
+        captured = emailMatch[0];
+        break;
+      }
+      const gaMatch = /google account:\s*([^(\n]+)/i.exec(raw);
+      if (gaMatch && gaMatch[1].trim()) {
+        captured = gaMatch[1].trim();
+        break;
+      }
+    }
+    if (captured) {
+      state.accountCaptureDoneForHref = location.href;
+      if (state.accounts[String(slot)].captured !== captured) {
+        state.accounts[String(slot)].captured = captured;
+        gmSet(STORAGE_KEYS.ACCOUNTS, state.accounts);
+        renderAccountStrip();
+        renderLabelEditorRows();
+      }
+    }
+  }
+
+  function switchToAccountSlot(slot) {
+    const keepChat = state.prefs.keepChat;
+    const stripped = stripSlotPrefix(location.pathname);
+    const targetPath = keepChat && stripped !== '/'
+      ? `/u/${slot}${stripped}`
+      : `/u/${slot}/prompts/new_chat`;
+    const targetUrl = `${targetPath}${keepChat ? location.search : ''}`;
+    location.assign(targetUrl);
+  }
+
+  function scheduleNewChatDefaults() {
+    if (!state.active || !isNewChatRoute()) return;
+    const sessionKey = `${location.pathname}${location.search}`;
+    if (state.newChatAppliedKey === sessionKey) return;
+
+    clearTimeout(state.newChatTimer);
+    state.newChatRetries = 0;
+
+    const attemptApply = () => {
+      if (!state.active || !isNewChatRoute()) return;
+      if (document.querySelector('ms-chat-turn')) {
+        state.newChatAppliedKey = sessionKey;
+        return;
+      }
+
+      ensureRunSettingsMounted();
+      findToolbarOrMenuControls();
+
+      const hasSettingsInDom = isRunSettingsMounted();
+      let allDone = true;
+
+      if (state.defaultSystemPrompt !== '') {
+        const ta = ensureSystemPromptTextarea();
+        if (ta) {
+          if (!document.querySelector('ms-chat-turn') && ta.value.trim() === '') {
+            setNativeInputValue(ta, state.defaultSystemPrompt);
+          }
+        } else {
+          allDone = false;
+        }
+      }
+
+      if (state.nativeRefs.groundingBtn) {
+        if (isSwitchChecked(state.nativeRefs.groundingBtn) === false && isElementUsable(state.nativeRefs.groundingBtn)) {
+          state.nativeRefs.groundingBtn.click();
+        }
+      } else {
+        allDone = false;
+      }
+
+      if (state.nativeRefs.urlContextBtn) {
+        if (isSwitchChecked(state.nativeRefs.urlContextBtn) === false && isElementUsable(state.nativeRefs.urlContextBtn)) {
+          state.nativeRefs.urlContextBtn.click();
+        }
+      } else {
+        allDone = false;
+      }
+
+      if ((hasSettingsInDom && allDone) || state.newChatRetries >= 18) {
+        state.newChatAppliedKey = sessionKey;
+        syncTopbarAndPopover();
+        return;
+      }
+      state.newChatRetries += 1;
+      state.newChatTimer = setTimeout(attemptApply, 250);
+    };
+
+    state.newChatTimer = setTimeout(attemptApply, 200);
+  }
+
+  const ui = {
+    topbar: null,
+    newChatBtn: null,
+    libraryBtn: null,
+    modelBtn: null,
+    settingsBtn: null,
+    saveBtn: null,
+    shareBtn: null,
+    rawBtn: null,
+    tokenPill: null,
+    keepChatBtn: null,
+    editLabelsBtn: null,
+    acctStrip: null,
+    acctButtons: [],
+    settingsPopover: null,
+    sysPromptTa: null,
+    sysClearBtn: null,
+    sysSaveDefaultBtn: null,
+    sysStatusEl: null,
+    thinkingBtn: null,
+    groundingToggleBtn: null,
+    urlContextToggleBtn: null,
+    resetDataBtn: null,
+    resetConfirmRow: null,
+    resetConfirmYesBtn: null,
+    labelEditor: null,
+    labelRowsWrap: null
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = `${UI_IGNORE_CLASS} ${className}`;
+    else node.className = UI_IGNORE_CLASS;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function makeButton(text, onClick, extraClass = '') {
+    const btn = el('button', `ais-btn ${extraClass}`.trim(), text);
+    btn.type = 'button';
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function triggerSpaNav(subPath) {
+    const slot = getActiveSlot();
+    const prefix = slot === 0 && !ACCOUNT_SLOT_RE.test(location.pathname) ? '' : `/u/${slot}`;
+    const fullPath = `${prefix}${subPath}`;
+    const nativeLink = [...document.querySelectorAll('ms-navbar a[href], mat-sidenav a[href]')].find((a) => {
+      const href = a.getAttribute('href') || '';
+      return href === fullPath || href.endsWith(subPath);
+    });
+    if (nativeLink) nativeLink.click();
+    else location.assign(fullPath);
+  }
+
+  function toggleRawMode() {
+    findToolbarOrMenuControls();
+    if (state.nativeRefs.rawBtn && isElementUsable(state.nativeRefs.rawBtn)) {
+      state.nativeRefs.rawBtn.click();
+      setTimeout(syncTopbarAndPopover, 120);
+      return;
+    }
+    if (!state.nativeRefs.moreBtn || state.rawModeBusy) return;
+    state.rawModeBusy = true;
+    state.nativeRefs.moreBtn.click();
+
+    let attempts = 0;
+    const pollMenu = () => {
+      state.rawModeTimer = null;
+      if (!state.active) {
+        state.rawModeBusy = false;
+        return;
+      }
+      const rawItem = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')]
+        .find((b) => /\braw\s*mode\b/i.test(getLabel(b)));
+      if (rawItem) {
+        rawItem.click();
+        state.rawModeBusy = false;
+        setTimeout(syncTopbarAndPopover, 120);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 6) {
+        state.rawModeTimer = setTimeout(pollMenu, 50);
+        return;
+      }
+      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+      if (backdrop) backdrop.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      state.rawModeBusy = false;
+      setTimeout(syncTopbarAndPopover, 120);
+    };
+    state.rawModeTimer = setTimeout(pollMenu, 60);
+  }
+
+  function toggleSettingsPopover(force) {
+    state.settingsOpen = typeof force === 'boolean' ? force : !state.settingsOpen;
+    if (state.settingsOpen) {
+      state.labelEditorOpen = false;
+      ensureRunSettingsMounted();
+      syncTopbarAndPopover();
+    }
+    ui.settingsPopover?.setAttribute('data-open', state.settingsOpen ? '1' : '0');
+    ui.settingsBtn?.setAttribute('data-active', state.settingsOpen ? '1' : '0');
+    ui.labelEditor?.setAttribute('data-open', '0');
+    ui.editLabelsBtn?.setAttribute('data-active', '0');
+  }
+
+  function toggleLabelEditor(force) {
+    state.labelEditorOpen = typeof force === 'boolean' ? force : !state.labelEditorOpen;
+    if (state.labelEditorOpen) {
+      state.settingsOpen = false;
+      renderLabelEditorRows();
+    }
+    ui.labelEditor?.setAttribute('data-open', state.labelEditorOpen ? '1' : '0');
+    ui.editLabelsBtn?.setAttribute('data-active', state.labelEditorOpen ? '1' : '0');
+    ui.settingsPopover?.setAttribute('data-open', '0');
+    ui.settingsBtn?.setAttribute('data-active', '0');
+  }
+
+  function resetAllScriptData(skipConfirm = false) {
+    if (!skipConfirm && !window.confirm('Reset all AI Studio userscript data (saved default System Prompt, cached/custom account names, and preferences)?')) {
+      return;
+    }
+    try {
+      if (typeof GM_listValues === 'function') {
+        for (const k of GM_listValues()) gmDelete(k);
+      } else {
+        for (const k of Object.values(STORAGE_KEYS)) gmDelete(k);
+      }
+    } catch {}
+    state.accounts = loadAccountsState();
+    state.prefs = loadPrefsState();
+    state.defaultSystemPrompt = '';
+    state.accountCaptureDoneForHref = '';
+    state.resetConfirmArmed = false;
+    if (ui.resetConfirmRow) ui.resetConfirmRow.style.display = 'none';
+    if (ui.resetDataBtn) {
+      ui.resetDataBtn.setAttribute('data-armed', '0');
+      ui.resetDataBtn.textContent = 'Reset Script Data';
+    }
+    renderAccountStrip();
+    renderLabelEditorRows();
+    syncTopbarAndPopover();
+  }
+
+  function renderAccountStrip() {
+    if (!ui.acctStrip) return;
+    const activeSlot = getActiveSlot();
+    ACCOUNT_SLOTS.forEach((slot, idx) => {
+      const btn = ui.acctButtons[idx];
+      if (!btn) return;
+      const label = getSlotDisplayLabel(slot);
+      btn.textContent = label;
+      btn.title = `${label} (Slot ${slot}) - click to switch`;
+      btn.setAttribute('data-active', slot === activeSlot ? '1' : '0');
+    });
+  }
+
+  function renderLabelEditorRows() {
+    if (!ui.labelRowsWrap) return;
+    while (ui.labelRowsWrap.firstChild) ui.labelRowsWrap.firstChild.remove();
+    for (const slot of ACCOUNT_SLOTS) {
+      const entry = state.accounts[String(slot)];
+      const row = el('div', 'ais-field');
+      const lbl = el('div', 'ais-label', `Slot ${slot} ${entry.captured ? `(${entry.captured})` : ''}`);
+      const inp = el('input', 'ais-input');
+      inp.type = 'text';
+      inp.placeholder = entry.captured || `Account ${slot + 1}`;
+      inp.value = entry.custom || '';
+      inp.addEventListener('input', () => {
+        state.accounts[String(slot)].custom = inp.value;
+        gmSet(STORAGE_KEYS.ACCOUNTS, state.accounts);
+        renderAccountStrip();
+      });
+      row.append(lbl, inp);
+      ui.labelRowsWrap.append(row);
+    }
+  }
+
+  function syncTopbarAndPopover() {
+    if (!state.active || !ui.topbar) return;
+    findToolbarOrMenuControls();
+
+    const inLibrary = isLibraryRoute();
+    const refs = state.nativeRefs;
+
+    ui.newChatBtn?.setAttribute('data-active', isNewChatRoute() ? '1' : '0');
+    ui.libraryBtn?.setAttribute('data-active', inLibrary ? '1' : '0');
+
+    if (ui.modelBtn) {
+      if (inLibrary) {
+        ui.modelBtn.style.display = 'none';
+      } else {
+        ui.modelBtn.style.removeProperty('display');
+        const rawModel = (refs.modelBtn?.textContent || '').replace(/\s+/g, ' ').trim();
+        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 26)}${rawModel.length > 26 ? '...' : ''} ▾` : 'Model ▾';
+        ui.modelBtn.disabled = !refs.modelBtn;
+      }
+    }
+
+    for (const [btn, nativeBtn] of [[ui.saveBtn, refs.saveBtn], [ui.shareBtn, refs.shareBtn]]) {
+      if (!btn) continue;
+      if (inLibrary) {
+        btn.style.display = 'none';
+      } else {
+        btn.style.removeProperty('display');
+        btn.disabled = !isElementUsable(nativeBtn);
+      }
+    }
+
+    if (ui.rawBtn) {
+      if (inLibrary) {
+        ui.rawBtn.style.display = 'none';
+      } else {
+        ui.rawBtn.style.removeProperty('display');
+        const rawActive = refs.rawBtn?.getAttribute('aria-pressed') === 'true' || refs.rawBtn?.getAttribute('aria-checked') === 'true';
+        ui.rawBtn.setAttribute('data-active', rawActive ? '1' : '0');
+        ui.rawBtn.disabled = !(refs.rawBtn || refs.moreBtn);
+      }
+    }
+
+    if (ui.tokenPill) {
+      if (inLibrary) {
+        ui.tokenPill.style.display = 'none';
+      } else {
+        const tokText = refs.tokenEl ? refs.tokenEl.textContent.replace(/\s+/g, ' ').trim() : '';
+        ui.tokenPill.style.removeProperty('display');
+        ui.tokenPill.textContent = tokText || '—';
+      }
+    }
+
+    if (ui.settingsBtn) {
+      ui.settingsBtn.style.display = inLibrary ? 'none' : '';
+    }
+
+    ui.keepChatBtn?.setAttribute('data-active', state.prefs.keepChat ? '1' : '0');
+
+    if (state.settingsOpen && !inLibrary) {
+      if (ui.sysPromptTa && document.activeElement !== ui.sysPromptTa) {
+        ui.sysPromptTa.value = refs.sysPromptTa ? refs.sysPromptTa.value : state.defaultSystemPrompt;
+      }
+      if (ui.sysStatusEl) {
+        ui.sysStatusEl.textContent = state.defaultSystemPrompt
+          ? `Default saved (${state.defaultSystemPrompt.length} chars)`
+          : 'No saved default';
+      }
+      if (ui.thinkingBtn) {
+        const thinkText = getThinkingDisplayText(refs.thinkingSelect);
+        ui.thinkingBtn.textContent = thinkText || 'Native Default';
+        ui.thinkingBtn.disabled = !refs.thinkingSelect;
+      }
+      if (ui.groundingToggleBtn) {
+        const on = isSwitchChecked(refs.groundingBtn);
+        ui.groundingToggleBtn.textContent = on ? 'ON' : 'OFF';
+        ui.groundingToggleBtn.setAttribute('data-active', on ? '1' : '0');
+        ui.groundingToggleBtn.disabled = !refs.groundingBtn;
+      }
+      if (ui.urlContextToggleBtn) {
+        const on = isSwitchChecked(refs.urlContextBtn);
+        ui.urlContextToggleBtn.textContent = on ? 'ON' : 'OFF';
+        ui.urlContextToggleBtn.setAttribute('data-active', on ? '1' : '0');
+        ui.urlContextToggleBtn.disabled = !refs.urlContextBtn;
+      }
+    }
+
+    renderAccountStrip();
+  }
+
+  function buildTopbarAndPopovers() {
+    if (!document.body || document.getElementById(UI_IDS.TOPBAR)) return;
+
+    const topbar = el('div');
+    topbar.id = UI_IDS.TOPBAR;
+    ui.topbar = topbar;
+
+    const leftGroup = el('div', 'ais-group');
+    ui.newChatBtn = makeButton('New Chat', () => triggerSpaNav('/prompts/new_chat'));
+    ui.libraryBtn = makeButton('Library', () => triggerSpaNav('/library'));
+    ui.modelBtn = makeButton('Model ▾', () => {
+      ensureRunSettingsMounted();
+      findToolbarOrMenuControls();
+      openNativeControlWithRevealFallback(state.nativeRefs.modelBtn, 'model');
+    });
+    ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover());
+    ui.saveBtn = makeButton('Save', () => {
+      findToolbarOrMenuControls();
+      state.nativeRefs.saveBtn?.click();
+    });
+    ui.shareBtn = makeButton('Share', () => {
+      findToolbarOrMenuControls();
+      state.nativeRefs.shareBtn?.click();
+    });
+    ui.rawBtn = makeButton('Raw', toggleRawMode);
+    ui.tokenPill = el('span', 'ais-token-pill', '—');
+
+    leftGroup.append(
+      ui.newChatBtn,
+      ui.libraryBtn,
+      ui.modelBtn,
+      ui.settingsBtn,
+      ui.saveBtn,
+      ui.shareBtn,
+      ui.rawBtn,
+      ui.tokenPill
+    );
+
+    const rightGroup = el('div', 'ais-group');
+    ui.keepChatBtn = makeButton('Keep chat', () => {
+      state.prefs.keepChat = !state.prefs.keepChat;
+      gmSet(STORAGE_KEYS.PREFS, state.prefs);
+      syncTopbarAndPopover();
+    });
+    ui.keepChatBtn.title = 'When ON, switching accounts keeps the current chat/library path';
+
+    ui.acctStrip = el('div', 'ais-acct-strip');
+    ui.acctButtons = ACCOUNT_SLOTS.map((slot) => {
+      const btn = makeButton(getSlotDisplayLabel(slot), () => switchToAccountSlot(slot), 'ais-acct-btn');
+      ui.acctStrip.append(btn);
+      return btn;
+    });
+
+    ui.editLabelsBtn = makeButton('Edit', () => toggleLabelEditor());
+    ui.editLabelsBtn.title = 'Edit account display labels';
+
+    rightGroup.append(ui.keepChatBtn, ui.acctStrip, ui.editLabelsBtn);
+    topbar.append(leftGroup, rightGroup);
+
+    const pop = el('div', 'ais-popover');
+    pop.id = UI_IDS.SETTINGS_POPOVER;
+    pop.setAttribute('data-open', '0');
+    ui.settingsPopover = pop;
+
+    const popTitle = el('div', 'ais-pop-title');
+    popTitle.append(el('span', '', 'Chat Settings'), makeButton('Close', () => toggleSettingsPopover(false)));
+
+    const sysField = el('div', 'ais-field');
+    const sysHeader = el('div', 'ais-field-row');
+    sysHeader.append(el('span', 'ais-label', 'System Prompt'));
+    ui.sysStatusEl = el('span', 'ais-muted-note', '');
+    sysHeader.append(ui.sysStatusEl);
+
+    ui.sysPromptTa = el('textarea', 'ais-textarea');
+    ui.sysPromptTa.placeholder = 'Enter system prompt...';
+    ui.sysPromptTa.setAttribute('dir', 'auto');
+    ui.sysPromptTa.addEventListener('input', () => {
+      const ta = ensureSystemPromptTextarea();
+      if (ta) setNativeInputValue(ta, ui.sysPromptTa.value);
+    });
+
+    const sysActions = el('div', 'ais-field-row');
+    ui.sysClearBtn = makeButton('Clear', () => {
+      ui.sysPromptTa.value = '';
+      const ta = ensureSystemPromptTextarea();
+      if (ta) setNativeInputValue(ta, '');
+    });
+    ui.sysSaveDefaultBtn = makeButton('Save as Default', () => {
+      state.defaultSystemPrompt = ui.sysPromptTa.value;
+      gmSet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, state.defaultSystemPrompt);
+      syncTopbarAndPopover();
+    });
+    const sysLoadDefaultBtn = makeButton('Use Default', () => {
+      ui.sysPromptTa.value = state.defaultSystemPrompt;
+      const ta = ensureSystemPromptTextarea();
+      if (ta) setNativeInputValue(ta, state.defaultSystemPrompt);
+    });
+    sysActions.append(ui.sysClearBtn, sysLoadDefaultBtn, ui.sysSaveDefaultBtn);
+    sysField.append(sysHeader, ui.sysPromptTa, sysActions);
+
+    const thinkRow = el('div', 'ais-field-row');
+    thinkRow.append(el('span', 'ais-label', 'Thinking Level'));
+    ui.thinkingBtn = makeButton('Native Default', () => {
+      ensureRunSettingsMounted();
+      findToolbarOrMenuControls();
+      openNativeControlWithRevealFallback(state.nativeRefs.thinkingSelect, 'thinking');
+    });
+    thinkRow.append(ui.thinkingBtn);
+
+    const groundRow = el('div', 'ais-field-row');
+    groundRow.append(el('span', 'ais-label', 'Grounding with Google'));
+    ui.groundingToggleBtn = makeButton('OFF', () => {
+      ensureRunSettingsMounted();
+      findToolbarOrMenuControls();
+      state.nativeRefs.groundingBtn?.click();
+      setTimeout(syncTopbarAndPopover, 120);
+    });
+    groundRow.append(ui.groundingToggleBtn);
+
+    const urlRow = el('div', 'ais-field-row');
+    urlRow.append(el('span', 'ais-label', 'URL Context'));
+    ui.urlContextToggleBtn = makeButton('OFF', () => {
+      ensureRunSettingsMounted();
+      findToolbarOrMenuControls();
+      state.nativeRefs.urlContextBtn?.click();
+      setTimeout(syncTopbarAndPopover, 120);
+    });
+    urlRow.append(ui.urlContextToggleBtn);
+
+    const resetSection = el('div', 'ais-field');
+    ui.resetDataBtn = makeButton('Reset Script Data', () => {
+      state.resetConfirmArmed = !state.resetConfirmArmed;
+      ui.resetDataBtn.setAttribute('data-armed', state.resetConfirmArmed ? '1' : '0');
+      ui.resetConfirmRow.style.display = state.resetConfirmArmed ? 'flex' : 'none';
+    }, 'ais-btn-danger');
+
+    ui.resetConfirmRow = el('div', 'ais-field-row');
+    ui.resetConfirmRow.style.display = 'none';
+    ui.resetConfirmYesBtn = makeButton('Confirm Reset', () => resetAllScriptData(true), 'ais-btn-danger');
+    const resetCancelBtn = makeButton('Cancel', () => {
+      state.resetConfirmArmed = false;
+      ui.resetDataBtn.setAttribute('data-armed', '0');
+      ui.resetConfirmRow.style.display = 'none';
+    });
+    ui.resetConfirmRow.append(el('span', 'ais-muted-note', 'Clear all saved data?'), resetCancelBtn, ui.resetConfirmYesBtn);
+    resetSection.append(ui.resetDataBtn, ui.resetConfirmRow);
+
+    pop.append(
+      popTitle,
+      el('div', 'ais-divider'),
+      sysField,
+      el('div', 'ais-divider'),
+      thinkRow,
+      groundRow,
+      urlRow,
+      el('div', 'ais-divider'),
+      resetSection
+    );
+
+    const labelPop = el('div', 'ais-popover');
+    labelPop.id = UI_IDS.LABEL_EDITOR;
+    labelPop.setAttribute('data-open', '0');
+    ui.labelEditor = labelPop;
+
+    const labelTitle = el('div', 'ais-pop-title');
+    labelTitle.append(el('span', '', 'Account Slot Labels (0 - 5)'), makeButton('Done', () => toggleLabelEditor(false)));
+    ui.labelRowsWrap = el('div', 'ais-field');
+    labelPop.append(labelTitle, el('div', 'ais-divider'), ui.labelRowsWrap);
+
+    document.body.append(topbar, pop, labelPop);
+    renderLabelEditorRows();
+    syncTopbarAndPopover();
+  }
+
+  function destroyCustomUi() {
+    for (const id of Object.values(UI_IDS)) {
+      document.getElementById(id)?.remove();
+    }
+    ui.topbar = null;
+    ui.settingsPopover = null;
+    ui.labelEditor = null;
+    ui.acctButtons = [];
+    state.settingsOpen = false;
+    state.labelEditorOpen = false;
+  }
+
+  function scheduleUiSync() {
+    if (!state.active || state.syncScheduled) return;
+    state.syncScheduled = true;
+    state.syncRafId = requestAnimationFrame(() => {
+      state.syncScheduled = false;
+      state.syncRafId = null;
+      if (!state.active) return;
+      buildTopbarAndPopovers();
+      processThinkingBlocks();
+      processTurnActionLabels();
+      tryCaptureActiveAccountLabel();
+      syncTopbarAndPopover();
+      syncAllTurnEditors();
+    });
+  }
+
+  function clearBootMask() {
+    clearTimeout(state.bootTimer);
+    state.bootTimer = null;
+    document.documentElement?.removeAttribute(BOOT_ATTR);
+  }
+
+  function clearAllAisAttributes() {
+    const html = document.documentElement;
+    if (html) {
+      for (const attr of [...html.attributes]) {
+        if (attr.name.startsWith('data-ais-')) html.removeAttribute(attr.name);
+      }
+    }
+    for (const elNode of document.querySelectorAll(`[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}]`)) {
+      elNode.removeAttribute(SCOPE_ATTR);
+      elNode.removeAttribute(BOOT_ATTR);
+      elNode.removeAttribute(REVEAL_ATTR);
+    }
+  }
+
+  function activateScope() {
+    if (state.active) return;
+    state.active = true;
+    document.documentElement?.setAttribute(SCOPE_ATTR, '1');
+    document.documentElement?.setAttribute(BOOT_ATTR, '1');
+    clearTimeout(state.bootTimer);
+    state.bootTimer = setTimeout(clearBootMask, 1200);
+
+    loadVazirmatnFont();
+    injectScopedStyles(document);
+    if (document.body) {
+      buildTopbarAndPopovers();
+      scanSubtree(document.body, true);
+      scheduleUiSync();
+      scheduleNewChatDefaults();
+      clearBootMask();
+    }
+  }
+
+  function deactivateScope() {
+    if (!state.active) return;
+    state.active = false;
+    clearBootMask();
+    clearRevealMode();
+    clearTimeout(state.newChatTimer);
+    state.newChatTimer = null;
+    clearTimeout(state.rawModeTimer);
+    state.rawModeTimer = null;
+    state.rawModeBusy = false;
+    clearTimeout(heightResetTimer);
+    heightResetTimer = null;
+    if (state.syncRafId !== null) cancelAnimationFrame(state.syncRafId);
+    state.syncRafId = null;
+    state.syncScheduled = false;
+    state.newChatAppliedKey = '';
+    state.accountCaptureDoneForHref = '';
+
+    clearAllAisAttributes();
+    destroyCustomUi();
+    restoreTurnActionLabels();
+    revertAllTurnEditors();
+    revertAllBidiAndFonts();
+
+    for (const k of Object.keys(state.nativeRefs)) {
+      state.nativeRefs[k] = null;
+    }
+  }
+
+  function handleRouteChange() {
+    state.lastHref = location.href;
+    clearRevealMode();
+    const shouldBeActive = isScopedRoute(location.pathname);
+    if (shouldBeActive) {
+      if (!state.active) activateScope();
+      state.accountCaptureDoneForHref = '';
+      if (isNewChatRoute(location.pathname)) scheduleNewChatDefaults();
+      else state.newChatAppliedKey = '';
+      scheduleUiSync();
+    } else {
+      deactivateScope();
+    }
+  }
+
+  function observeRoot(root) {
+    if (!root || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    if (state.active) injectScopedStyles(root);
+
+    const queueAndSettle = (elNode) => {
+      if (!state.active || !isActiveElement(elNode)) return;
+      queueWithAncestors(elNode);
+      scheduleSettleScan(false, elNode.closest(CHAT_CONTENT_SELECTOR) || elNode);
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      if (location.href !== state.lastHref) handleRouteChange();
+      if (!state.active) return;
+
+      let needUiSync = false;
+      for (const m of mutations) {
+        if (m.type === 'characterData') {
+          queueAndSettle(m.target.parentElement);
+        } else if (m.type === 'attributes') {
+          if (isActiveElement(m.target)) {
+            dirtyElements.add(m.target);
+            if (m.attributeName === 'contenteditable') scheduleSettleScan(false, m.target);
+          }
+          needUiSync = true;
+        } else if (m.type === 'childList') {
+          needUiSync = true;
+          queueAndSettle(m.target);
+          for (const added of m.addedNodes) {
+            if (isActiveElement(added)) {
+              scanSubtree(added, false);
+              scheduleSettleScan(false, added);
+            }
+          }
+        }
+      }
+      if (dirtyElements.size) scheduleFlush();
+      if (needUiSync) scheduleUiSync();
+    });
+
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['dir', 'contenteditable', 'aria-expanded', 'aria-checked']
+    });
+    if (root instanceof ShadowRoot && state.active) scanSubtree(root, true);
+  }
+
+  function installEventListeners() {
+    const isPromptTextarea = (elNode) => elNode?.tagName === 'TEXTAREA' && elNode.closest(PROMPT_COMPOSER_SELECTOR);
+
+    window.addEventListener('popstate', handleRouteChange, true);
+    window.addEventListener('hashchange', handleRouteChange, true);
+    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+      window.navigation.addEventListener('navigatesuccess', handleRouteChange);
+    }
+    setInterval(() => {
+      if (location.href !== state.lastHref) handleRouteChange();
+    }, 450);
+
+    document.addEventListener('click', (e) => {
+      if (!state.active || e.target?.nodeType !== 1) return;
+
+      const thoughtBlock = e.target.closest('model-thoughts, ms-thought-chunk, ms-agent-activity-steps');
+      if (thoughtBlock && e.isTrusted) state.userExpandedThoughts.add(thoughtBlock);
+
+      if (
+        document.documentElement?.hasAttribute(REVEAL_ATTR) &&
+        !e.target.closest('ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
+        e.target !== ui.modelBtn &&
+        e.target !== ui.thinkingBtn
+      ) {
+        clearRevealMode();
+      }
+
+      if (state.settingsOpen && !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}`) && e.target !== ui.settingsBtn) {
+        toggleSettingsPopover(false);
+      }
+      if (state.labelEditorOpen && !e.target.closest(`#${UI_IDS.LABEL_EDITOR}`) && e.target !== ui.editLabelsBtn) {
+        toggleLabelEditor(false);
+      }
+
+      if (e.target.closest('ms-prompt-box button, ms-prompt-input-wrapper button, ms-run-button button')) {
+        schedulePromptHeightReset();
+      }
+      if (e.target.closest('ms-chat-turn')) {
+        requestAnimationFrame(syncAllTurnEditors);
+      }
+      setTimeout(scheduleUiSync, 80);
+    }, true);
+
+    document.addEventListener('focusin', (e) => {
+      if (state.active && isTurnEditorTextarea(e.target)) syncTurnEditorTextarea(e.target);
+    }, true);
+
+    document.addEventListener('change', (e) => {
+      if (state.active && e.target?.tagName === 'SELECT') processElement(e.target, false);
+    }, true);
+
+    document.addEventListener('input', (e) => {
+      if (!state.active) return;
+      let target = e.target;
+      if (target?.nodeType !== 1) return;
+      if (target.isContentEditable) {
+        while (target.parentElement?.isContentEditable) target = target.parentElement;
+        processElement(target, false);
+      } else if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+        if (!target.closest(`.${UI_IGNORE_CLASS}`)) processElement(target, false);
+        if (target.value === '' && isPromptTextarea(target)) schedulePromptHeightReset();
+        else if (isTurnEditorTextarea(target)) syncTurnEditorTextarea(target);
+      }
+    }, true);
+
+    document.addEventListener('keydown', (e) => {
+      if (!state.active) return;
+      if (e.key === 'Escape') {
+        if (document.documentElement?.hasAttribute(REVEAL_ATTR)) clearRevealMode();
+        if (state.settingsOpen) toggleSettingsPopover(false);
+        if (state.labelEditorOpen) toggleLabelEditor(false);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && isPromptTextarea(e.target)) {
+        schedulePromptHeightReset();
+      }
+    }, true);
+
+    window.addEventListener('resize', () => {
+      if (state.active) requestAnimationFrame(syncAllTurnEditors);
+    }, { passive: true });
+  }
+
+  function init() {
+    if (!document.documentElement) return;
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('Reset AI Studio UI Data', () => resetAllScriptData(false));
+    }
+
+    observeRoot(document);
+    installEventListeners();
+
+    if (isScopedRoute(location.pathname)) {
+      activateScope();
+    }
+
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', () => {
+        if (state.active) {
+          buildTopbarAndPopovers();
+          scanSubtree(document.body, true);
+          scheduleUiSync();
+          scheduleNewChatDefaults();
+          clearBootMask();
+        }
+      }, { once: true });
+    }
+  }
+
+  if (document.documentElement) init();
+  else document.addEventListener('DOMContentLoaded', init, { once: true });
+})();
