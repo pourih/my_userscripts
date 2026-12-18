@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      4.1.0
+// @version      4.1.1
 // @description  First-strong-letter BiDi directionality, lazy Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio lag-fix CSS, full-height inline turn editor, Run settings guard, and new-chat defaults persistence.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
@@ -38,7 +38,7 @@
     selectors: {
       runSettingsPanel: 'ms-run-settings',
       rightSidePanel: 'ms-right-side-panel',
-      toggleRunSettingsBtn: 'button[aria-label="Toggle run settings panel"]',
+      toggleRunSettingsBtn: 'button[aria-label="Toggle run settings panel"], button.runsettings-toggle-button, button[aria-label*="run settings" i]:not([aria-label*="close" i])',
       modelSelector: 'ms-model-selector',
       modelRowPrefix: 'model-carousel-row-',
       modelSearchInput: 'input[aria-label="Search"], input[placeholder*="search for a model" i]',
@@ -47,7 +47,9 @@
       selectPanel: '.mat-mdc-select-panel',
       selectOption: 'mat-option',
       systemInstructionsPanel: 'ms-system-instructions-panel, ms-system-instructions',
-      systemInstructionsTextarea: 'textarea[aria-label*="system instruction" i]',
+      systemInstructionsCardBtn: 'button[data-test-system-instructions-card], button.system-instructions-card',
+      systemInstructionsPreview: '.subtitle',
+      systemInstructionsTextarea: 'textarea[aria-label*="system instruction" i], textarea[placeholder*="system instruction" i], textarea[placeholder*="tone and style" i]',
       switchBtn: 'button[role="switch"]'
     },
     skipToolRe: /\b(structured\s*outputs?|function\s*calling)\b/i
@@ -213,7 +215,7 @@
   const getUrlPath = (urlStr) => {
     try { return new URL(urlStr, location.origin).pathname; } catch { return location.pathname; }
   };
-  const isUnsavedAiStudioUrl = (urlStr) => /^(?:\/|\/(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getUrlPath(urlStr));
+  const isUnsavedAiStudioUrl = (urlStr) => /^(?:\/(?:u\/\d+\/)?|\/(?:u\/\d+\/)?(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getUrlPath(urlStr));
   const isSavedAiStudioUrl = (urlStr) => /\/prompts\/(?!new_chat(?:\/|$))[^/?#]+/i.test(getUrlPath(urlStr));
 
   function setStyles(el, styles) {
@@ -1136,7 +1138,9 @@
 
     let sysInstrSaveTimer = null;
     let pendingSysInstrValue = null;
-    let lastSysInstrTriggerAt = 0;
+    let userOpenedSysInstr = false;
+    let sysInstrBaselineText = null;
+    let sysInstrWatchToken = 0;
     let thinkingWatchToken = 0;
 
     aiStudioHooks.isApplyingDefaults = () => isApplying;
@@ -1221,12 +1225,43 @@
       });
     }
 
+    function dispatchEscape() {
+      for (const target of [document, document.body]) {
+        target?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+        target?.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      }
+    }
+
     function setNativeValue(el, value, proto) {
+      const str = String(value);
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) setter.call(el, String(value));
-      else el.value = String(value);
+      try {
+        if (setter) setter.call(el, str);
+        else el.value = str;
+      } catch {
+        el.value = str;
+      }
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function readEditorValue(el) {
+      if (el.tagName === 'TEXTAREA') return el.value;
+      if (el.isContentEditable) return el.textContent === '' ? '' : el.innerText;
+      return '';
+    }
+
+    function writeEditorValue(el, value) {
+      const str = String(value);
+      try { el.focus(); } catch {}
+      if (el.tagName === 'TEXTAREA') {
+        setNativeValue(el, str, HTMLTextAreaElement.prototype);
+      } else if (el.isContentEditable) {
+        el.textContent = str;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
     }
 
     function getRunSettingsPanel() {
@@ -1258,10 +1293,17 @@
       return null;
     }
 
+    function getModelTitleText(box) {
+      return normText(box?.querySelector('.title')?.textContent);
+    }
+
+    function getModelSlugText(box) {
+      return normText(box?.querySelector('[data-test-id="model-name"]')?.textContent);
+    }
+
     function getModelDisplayText(box) {
       if (!box) return '';
-      const trigger = box.querySelector('button') || box;
-      return stripIconsText(trigger);
+      return getModelTitleText(box) || getModelSlugText(box) || stripIconsText(box.querySelector('button') || box);
     }
 
     function normalizeToolKey(label) {
@@ -1317,16 +1359,55 @@
       return result;
     }
 
-    function isSystemInstructionsTextarea(el) {
-      if (!el || el.tagName !== 'TEXTAREA') return false;
-      if (el.closest('ms-chat-turn') || el.closest(PROMPT_COMPOSER_SELECTOR)) return false;
-      if (/system\s*instruction/i.test(el.getAttribute('aria-label') || '')) return true;
-      if (el.closest(SEL.systemInstructionsPanel)) return true;
-      const dialog = el.closest('mat-dialog-container, [role="dialog"]');
-      if (dialog && (performance.now() - lastSysInstrTriggerAt < 10000 || /system\s*instruction/i.test(dialog.textContent || ''))) {
-        return true;
+    function readSystemInstructionsPreview(panel) {
+      const scope = panel || document;
+      const host = scope.querySelector('ms-system-instructions-panel');
+      if (!host) return null;
+      const sub = host.querySelector(SEL.systemInstructionsPreview);
+      if (!sub) return null;
+      return sub.classList.contains('has-value') ? sub.textContent : '';
+    }
+
+    function findVisibleSystemInstructionsEditor() {
+      const selectors = [
+        'ms-system-instructions textarea',
+        'ms-system-instructions-panel textarea',
+        'ms-sliding-right-panel textarea',
+        'mat-dialog-container textarea',
+        '[role="dialog"] textarea',
+        SEL.systemInstructionsTextarea,
+        'ms-run-settings textarea',
+        'ms-system-instructions [contenteditable="true"]',
+        'ms-system-instructions-panel [contenteditable="true"]'
+      ].join(', ');
+      for (const el of document.querySelectorAll(selectors)) {
+        if (!isElementVisible(el)) continue;
+        if (el.closest('ms-chat-turn') || el.closest(PROMPT_COMPOSER_SELECTOR) || el.closest(SEL.modelSelector)) continue;
+        return el;
       }
-      return false;
+      return null;
+    }
+
+    function getSystemInstructionsEditor(rawTarget) {
+      if (!rawTarget || rawTarget.nodeType !== 1) return null;
+      let el = rawTarget;
+      if (el.isContentEditable) {
+        while (el.parentElement?.isContentEditable) el = el.parentElement;
+      } else if (el.tagName !== 'TEXTAREA') {
+        return null;
+      }
+      if (el.closest('ms-chat-turn') || el.closest(PROMPT_COMPOSER_SELECTOR) || el.closest(SEL.modelSelector)) return null;
+
+      if (/system\s*instruction/i.test(el.getAttribute('aria-label') || '')) return el;
+      if (/system\s*instruction|tone and style/i.test(el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '')) return el;
+      if (el.closest(SEL.systemInstructionsPanel)) return el;
+
+      const panelOrDialog = el.closest('ms-sliding-right-panel, mat-dialog-container, [role="dialog"]');
+      if (panelOrDialog) {
+        if (userOpenedSysInstr || /system\s*instruction/i.test(panelOrDialog.textContent || '')) return el;
+      }
+      if (el.tagName === 'TEXTAREA' && el.closest(SEL.runSettingsPanel)) return el;
+      return null;
     }
 
     function flushSystemInstructionsSave() {
@@ -1340,13 +1421,46 @@
       updateDefaults((d) => { d.systemInstructions = val; });
     }
 
+    function scheduleSystemInstructionsSave(val) {
+      pendingSysInstrValue = val;
+      clearTimeout(sysInstrSaveTimer);
+      sysInstrSaveTimer = setTimeout(flushSystemInstructionsSave, CFG.sysInstrDebounceMs);
+    }
+
+    function watchSystemInstructionsPreviewClose() {
+      const token = ++sysInstrWatchToken;
+      let sawEditor = Boolean(findVisibleSystemInstructionsEditor());
+      const startedAt = performance.now();
+
+      const poll = () => {
+        if (token !== sysInstrWatchToken || !userOpenedSysInstr || isApplying || !isUnsavedAiStudioUrl(location.href)) return;
+        const editorOpen = Boolean(findVisibleSystemInstructionsEditor());
+        if (editorOpen) {
+          sawEditor = true;
+          if (performance.now() - startedAt < 120000) setTimeout(poll, 220);
+          return;
+        }
+        if (sawEditor) {
+          userOpenedSysInstr = false;
+          setTimeout(() => {
+            if (token !== sysInstrWatchToken || !canCapture()) return;
+            const afterText = readSystemInstructionsPreview(getRunSettingsPanel());
+            if (afterText !== null && afterText !== sysInstrBaselineText) {
+              updateDefaults((d) => { d.systemInstructions = afterText; });
+            }
+          }, 120);
+          return;
+        }
+        if (performance.now() - startedAt < 5000) setTimeout(poll, 160);
+        else userOpenedSysInstr = false;
+      };
+      setTimeout(poll, 160);
+    }
+
     async function closeSelectOverlays() {
       const backdrop = document.querySelector('.cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
-      for (const target of [document, document.body]) {
-        target?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
-        target?.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
-      }
+      dispatchEscape();
       await waitFor(() => !getVisibleSelectPanels().length, 1200);
     }
 
@@ -1361,6 +1475,55 @@
       if (search && isElementVisible(search)) {
         await closeSelectOverlays();
       }
+    }
+
+    async function closeSystemInstructionsEditor(editor, panel) {
+      const isClosed = () => !findVisibleSystemInstructionsEditor();
+      const isNotClosePanelBtn = (btn) => !/\bclose run settings\b/i.test(getAccessibleLabel(btn));
+
+      const slidingPanel = editor?.closest('ms-sliding-right-panel') || panel?.querySelector('ms-sliding-right-panel');
+      if (slidingPanel) {
+        const backBtn = [...slidingPanel.querySelectorAll('button, [role="button"]')].find((btn) => {
+          if (!isElementVisible(btn) || !isNotClosePanelBtn(btn)) return false;
+          if (btn.classList.contains('back-button')) return true;
+          const label = getAccessibleLabel(btn);
+          const icon = getIconText(btn);
+          return /\b(back|close|dismiss|done|save)\b/.test(label) || /^(arrow_back|arrow_back_ios|chevron_left|close)$/.test(icon);
+        });
+        if (backBtn) {
+          backBtn.click();
+          if (await waitFor(isClosed, 1800)) return;
+        }
+      }
+
+      const subviewBack = panel?.querySelector('.overlay-header.is-subview button.back-button, .overlay-header.is-subview button');
+      if (subviewBack && isElementVisible(subviewBack) && isNotClosePanelBtn(subviewBack)) {
+        subviewBack.click();
+        if (await waitFor(isClosed, 1800)) return;
+      }
+
+      const dialog = editor?.closest('mat-dialog-container, [role="dialog"]');
+      if (dialog) {
+        for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
+          if (!isElementVisible(btn)) continue;
+          if (/^(save|done|apply|ok)$/.test(getAccessibleLabel(btn, true))) {
+            btn.click();
+            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500)) return;
+            break;
+          }
+        }
+        for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
+          if (!isElementVisible(btn)) continue;
+          if (/\b(close|dismiss)\b/.test(getAccessibleLabel(btn)) || getIconText(btn) === 'close') {
+            btn.click();
+            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500)) return;
+            break;
+          }
+        }
+      }
+
+      dispatchEscape();
+      await waitFor(isClosed, 1200);
     }
 
     async function openRunSettingsIfNeeded() {
@@ -1399,12 +1562,15 @@
     }
 
     function matchesModelDisplay(box, modelDef) {
-      const current = getModelDisplayText(box).toLowerCase();
-      if (!current) return false;
+      if (!box) return false;
+      const slug = getModelSlugText(box).toLowerCase();
+      const title = getModelTitleText(box).toLowerCase();
+      const fallback = stripIconsText(box.querySelector('button') || box).toLowerCase();
       const shortId = modelDef.id ? modelDef.id.replace(/^models\//, '').toLowerCase() : '';
-      if (shortId && current.includes(shortId)) return true;
-      if (modelDef.label && current === modelDef.label.toLowerCase()) return true;
-      if (modelDef.label && current.includes(modelDef.label.toLowerCase())) return true;
+      const targetLabel = modelDef.label ? modelDef.label.toLowerCase() : '';
+      if (shortId && (slug === shortId || title.includes(shortId) || (!slug && fallback.includes(shortId)))) return true;
+      if (targetLabel && (title === targetLabel || slug === targetLabel)) return true;
+      if (targetLabel && !slug && !title && fallback.includes(targetLabel)) return true;
       return false;
     }
 
@@ -1497,63 +1663,43 @@
 
     async function applySystemInstructions(targetText, panel, runToken) {
       if (targetText === null || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
-      const scope = panel || document;
-      const inlineTa = [...scope.querySelectorAll(SEL.systemInstructionsTextarea)].find(isElementVisible);
-      if (inlineTa) {
-        if (inlineTa.value !== targetText) {
-          setNativeValue(inlineTa, targetText, HTMLTextAreaElement.prototype);
-          inlineTa.dispatchEvent(new Event('blur', { bubbles: true }));
-          await sleep(150);
+      const scope = panel || getRunSettingsPanel() || document;
+
+      // Skip opening the sliding panel if the card preview already matches exactly.
+      const preview = readSystemInstructionsPreview(scope);
+      if (preview !== null && preview === targetText) return;
+
+      // If an inline editor is already open, update it directly.
+      const alreadyOpen = findVisibleSystemInstructionsEditor();
+      if (alreadyOpen) {
+        if (readEditorValue(alreadyOpen) !== targetText) {
+          writeEditorValue(alreadyOpen, targetText);
+          await sleep(180);
         }
         return;
       }
 
-      // Avoid flashing the System instructions dialog on every fresh chat when saved value is empty.
-      if (targetText === '') return;
+      // Avoid flashing the System instructions panel on fresh chats when saved value is empty.
+      if (targetText === '' && (preview === null || preview === '')) return;
 
-      const host = scope.querySelector(SEL.systemInstructionsPanel);
-      const triggerBtn = host?.querySelector('button, [role="button"]');
+      const host = scope.querySelector('ms-system-instructions-panel') || scope.querySelector(SEL.systemInstructionsPanel);
+      const triggerBtn = host?.querySelector(SEL.systemInstructionsCardBtn) || host?.querySelector('button, [role="button"]');
       if (!triggerBtn || !isElementVisible(triggerBtn)) return;
 
       triggerBtn.click();
-      const dialogTa = await waitFor(() => {
-        const candidates = [
-          ...document.querySelectorAll(`mat-dialog-container textarea, [role="dialog"] textarea, ${SEL.systemInstructionsTextarea}`)
-        ];
-        return candidates.find((ta) => isElementVisible(ta) && !ta.closest('ms-chat-turn') && !ta.closest(PROMPT_COMPOSER_SELECTOR)) || null;
-      }, 3500);
-      if (!dialogTa) return;
-
-      if (dialogTa.value !== targetText) {
-        setNativeValue(dialogTa, targetText, HTMLTextAreaElement.prototype);
-        dialogTa.dispatchEvent(new Event('blur', { bubbles: true }));
-        await sleep(150);
+      const editor = await waitFor(() => findVisibleSystemInstructionsEditor(), 3500);
+      if (!editor) {
+        console.info('[BiDi/AIStudio] System instructions editor not found; skipping.');
+        return;
       }
 
-      const dialog = dialogTa.closest('mat-dialog-container, [role="dialog"]');
-      if (dialog) {
-        let closed = false;
-        for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
-          if (!isElementVisible(btn)) continue;
-          const label = getAccessibleLabel(btn, true);
-          if (/^(save|done|apply|ok)$/.test(label)) {
-            btn.click();
-            closed = Boolean(await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500));
-            if (closed) break;
-          }
-        }
-        if (!closed) {
-          for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
-            if (!isElementVisible(btn)) continue;
-            if (/\b(close|dismiss)\b/.test(getAccessibleLabel(btn)) || getIconText(btn) === 'close') {
-              btn.click();
-              closed = Boolean(await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500));
-              if (closed) break;
-            }
-          }
-        }
-        if (!closed) await closeSelectOverlays();
+      if (readEditorValue(editor) !== targetText) {
+        writeEditorValue(editor, targetText);
+        await sleep(220);
       }
+
+      await closeSystemInstructionsEditor(editor, panel || getRunSettingsPanel());
+      await sleep(120);
     }
 
     async function applyTools(savedTools, panel, runToken) {
@@ -1585,6 +1731,8 @@
       const runToken = ++activeRunToken;
       isApplying = true;
       userTouchedPanel = false;
+      userOpenedSysInstr = false;
+      sysInstrWatchToken += 1;
       appliedVisitSeq = expectedVisit;
       let openedByScript = false;
       let panel = null;
@@ -1636,6 +1784,8 @@
     function startNewChatVisit(delayMs = CFG.applyDelayMs) {
       visitSeq += 1;
       activeRunToken += 1;
+      userOpenedSysInstr = false;
+      sysInstrWatchToken += 1;
       clearTimeout(applyTimer);
       applyTimer = null;
       scheduleVisitApply(delayMs);
@@ -1668,6 +1818,8 @@
         startNewChatVisit(CFG.applyDelayMs);
       } else {
         activeRunToken += 1;
+        userOpenedSysInstr = false;
+        sysInstrWatchToken += 1;
         clearTimeout(applyTimer);
         applyTimer = null;
       }
@@ -1692,9 +1844,13 @@
 
       if (!canCapture()) return;
 
-      // System instructions dialog trigger tracking.
-      if (target.closest(SEL.systemInstructionsPanel)) {
-        lastSysInstrTriggerAt = performance.now();
+      // Track user opening the System instructions card (and watch card preview on close).
+      if (target.closest(SEL.systemInstructionsCardBtn) || target.closest('ms-system-instructions-panel')) {
+        if (!findVisibleSystemInstructionsEditor()) {
+          userOpenedSysInstr = true;
+          sysInstrBaselineText = readSystemInstructionsPreview(getRunSettingsPanel());
+          watchSystemInstructionsPreviewClose();
+        }
       }
 
       // Model picker row selection.
@@ -1748,15 +1904,23 @@
 
     const onSysInstrEdit = (e) => {
       if (!e.isTrusted || !canCapture()) return;
-      if (!isSystemInstructionsTextarea(e.target)) return;
-      pendingSysInstrValue = e.target.value;
-      clearTimeout(sysInstrSaveTimer);
-      sysInstrSaveTimer = setTimeout(flushSystemInstructionsSave, CFG.sysInstrDebounceMs);
+      const editor = getSystemInstructionsEditor(e.target);
+      if (!editor) return;
+      scheduleSystemInstructionsSave(readEditorValue(editor));
     };
     document.addEventListener('input', onSysInstrEdit, true);
     document.addEventListener('change', onSysInstrEdit, true);
+    document.addEventListener('paste', (e) => {
+      if (!e.isTrusted) return;
+      const target = e.target;
+      setTimeout(() => {
+        if (!canCapture()) return;
+        const editor = getSystemInstructionsEditor(target);
+        if (editor) scheduleSystemInstructionsSave(readEditorValue(editor));
+      }, 0);
+    }, true);
     document.addEventListener('focusout', (e) => {
-      if (isSystemInstructionsTextarea(e.target)) flushSystemInstructionsSave();
+      if (getSystemInstructionsEditor(e.target)) flushSystemInstructionsSave();
     }, true);
 
     window.addEventListener('pagehide', flushSystemInstructionsSave, true);
