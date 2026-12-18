@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.4.2
+// @version      1.4.3
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -521,6 +521,7 @@
     }
 
     html[${SCOPE_ATTR}="1"] :is(
+      app-root,
       ms-app,
       ms-app > div,
       .banner-and-app-container,
@@ -528,6 +529,7 @@
       .layout-wrapper[role="main"],
       .layout-main,
       .router-outlet-wrapper,
+      [${LIBRARY_FLEX_ATTR}="1"],
       ms-prompt-switcher,
       ms-prompt-renderer,
       ms-chunk-editor,
@@ -794,6 +796,16 @@
     }
 
     html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library {
+      --color-v3-surface: var(--ais-bg);
+      --color-v3-surface-container: var(--ais-surface);
+      --color-v3-surface-container-high: var(--ais-surface-2);
+      --color-v3-surface-container-highest: var(--ais-hover);
+      --color-v3-hover: var(--ais-hover);
+      --color-v3-outline: var(--ais-border-strong);
+      --color-v3-outline-var: var(--ais-border);
+      --color-v3-text: var(--ais-text);
+      --color-v3-text-var: var(--ais-muted);
+      --color-v3-text-link: var(--ais-accent);
       display: flex !important;
       flex-direction: column !important;
       flex: 1 1 0% !important;
@@ -806,35 +818,116 @@
       overflow-y: auto !important;
       overflow-x: hidden !important;
       background: var(--ais-bg) !important;
+      background-color: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       box-sizing: border-box !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] :is(.library-container, ms-library-table) {
-      background: var(--ais-bg) !important;
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library :is(
+      .page-content-wrapper,
+      .padding-wrapper,
+      .page-content-inner-wrapper,
+      .library-container,
+      ms-library-table,
+      section.lib-view,
+      .lib-table-wrapper
+    ) {
+      background: transparent !important;
+      background-color: transparent !important;
       color: var(--ais-text) !important;
+      height: auto !important;
+      overflow: visible !important;
+      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library .padding-wrapper {
+      padding-left: 0 !important;
+      padding-right: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] :is(.library-container, ms-library-table) {
+      display: block !important;
       max-width: 980px !important;
       width: 100% !important;
       margin-inline: auto !important;
       padding: 0 !important;
-      overflow: visible !important;
       flex: 0 0 auto !important;
-      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library-table section.lib-view {
+      padding-top: 6px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library-table .header-container {
+      margin-bottom: 18px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library-table .lib-table-wrapper {
+      margin-left: 0 !important;
+      margin-right: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library ms-button-toggle .toggle-group {
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library ms-button-toggle .slide-indicator {
+      background: var(--ais-hover) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library ms-library-search-bar .input-wrapper input[ms-input] {
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+      color: var(--ais-text) !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(ms-library-table table.mat-mdc-table, ms-library table, ms-library mat-table, ms-library .mat-mdc-table) {
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border) !important;
       border-radius: 10px !important;
+      overflow: hidden !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library thead tr.mat-mdc-header-row {
+      background: var(--ais-surface-2) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library th.mat-mdc-header-cell {
+      background: transparent !important;
+      color: var(--ais-muted) !important;
+      border-bottom: 1px solid var(--ais-border) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(ms-library tbody tr.mat-mdc-row, ms-library tr, ms-library mat-row, ms-library .mat-mdc-row) {
+      background: var(--ais-surface) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library tbody tr.mat-mdc-row td.mat-mdc-cell {
+      border-bottom: 1px solid var(--ais-border) !important;
+      color: var(--ais-text) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library tbody tr.mat-mdc-row:last-child td.mat-mdc-cell {
+      border-bottom: 0 !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(ms-library tbody tr.mat-mdc-row, ms-library tr, ms-library mat-row, ms-library .mat-mdc-row):hover {
       background: var(--ais-hover) !important;
     }
 
-    html[${SCOPE_ATTR}="1"] ms-library td.cdk-column-name a.name-btn {
+    html[${SCOPE_ATTR}="1"] ms-library tbody tr.mat-mdc-row:hover td:first-child,
+    html[${SCOPE_ATTR}="1"] ms-library tbody tr.mat-mdc-row:hover td:last-child {
+      border-radius: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library :is(td.cdk-column-name a.name-btn, td.name-cell a.name-link) {
       color: var(--ais-text) !important;
       text-decoration: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-library :is(.sub-text, .prompt-icon) {
+      color: var(--ais-muted) !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(.mat-mdc-menu-panel, .mat-mdc-select-panel, .mat-mdc-dialog-surface, [role="menu"], [role="listbox"], [role="dialog"]) {
@@ -844,7 +937,7 @@
       border-radius: 8px !important;
     }
 
-    #${UI_IDS.TOPBAR} {
+    #ais-topbar {
       position: fixed !important;
       top: 0 !important;
       left: 0 !important;
@@ -865,27 +958,27 @@
       user-select: none !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-group {
+    #ais-topbar .ais-group {
       display: flex !important;
       align-items: center !important;
       gap: 5px !important;
       min-width: 0 !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-group-left {
+    #ais-topbar .ais-group-left {
       overflow-x: auto !important;
       scrollbar-width: none !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-group-left::-webkit-scrollbar {
+    #ais-topbar .ais-group-left::-webkit-scrollbar {
       display: none !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-group-right {
+    #ais-topbar .ais-group-right {
       flex-shrink: 0 !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-acct-strip {
+    #ais-topbar .ais-acct-strip {
       display: flex !important;
       align-items: center !important;
       gap: 4px !important;
@@ -894,7 +987,7 @@
       max-width: 46vw !important;
     }
 
-    #${UI_IDS.TOPBAR} .ais-acct-strip::-webkit-scrollbar {
+    #ais-topbar .ais-acct-strip::-webkit-scrollbar {
       display: none !important;
     }
 
@@ -980,11 +1073,11 @@
       display: flex !important;
     }
 
-    #${UI_IDS.SETTINGS_POPOVER} {
+    #ais-settings-popover {
       left: 12px !important;
     }
 
-    #${UI_IDS.LABEL_EDITOR} {
+    #ais-label-editor {
       right: 12px !important;
     }
 
@@ -1081,7 +1174,7 @@
     'https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/variable/Vazirmatn[wght].woff2'
   ];
 
-  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, model-response, model-thoughts, ms-thought-chunk, ms-agent-activity-steps, ms-library, ms-library-table, mat-table, mat-row, td.cdk-column-name, a.name-btn';
+  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, model-response, model-thoughts, ms-thought-chunk, ms-agent-activity-steps, ms-library, ms-library-table, mat-table, mat-row, td.cdk-column-name, a.name-btn, a.name-link';
   const PROMPT_COMPOSER_SELECTOR = 'ms-prompt-box, ms-prompt-input-wrapper';
 
   const BIDI_CSS = `
@@ -1178,9 +1271,9 @@
   function setDisplayIfChanged(node, val) {
     if (!node) return;
     if (val === '') {
-      if (node.style.display !== '') node.style.removeProperty('display');
-    } else if (node.style.display !== val) {
-      node.style.display = val;
+      if (node.style.getPropertyValue('display') !== '') node.style.removeProperty('display');
+    } else if (node.style.getPropertyValue('display') !== val || node.style.getPropertyPriority('display') !== 'important') {
+      node.style.setProperty('display', val, 'important');
     }
   }
 
