@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.3.0
+// @version      1.4.0
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -174,6 +174,8 @@
       --ais-danger: #f7768e;
       --ais-ok: #73daca;
       background: var(--ais-bg) !important;
+      height: 100dvh !important;
+      overflow: hidden !important;
     }
 
     html[${SCOPE_ATTR}="1"] body,
@@ -195,6 +197,11 @@
       background: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+      height: 100dvh !important;
+      margin: 0 !important;
+      overflow: hidden !important;
+      display: flex !important;
+      flex-direction: column !important;
       padding-top: 44px !important;
       box-sizing: border-box !important;
     }
@@ -231,6 +238,8 @@
       ms-paid-api-key-button,
       ms-get-code-button,
       ms-history-drawer,
+      ms-chat-bottom-overlay,
+      ms-frozen-lake-overlay,
       ms-scroll-to-bottom,
       [class*="scroll-to-bottom" i],
       [class*="scroll-bottom" i],
@@ -245,10 +254,35 @@
     }
 
     html[${SCOPE_ATTR}="1"] :is(
+      app-root,
+      ms-app,
+      .banner-and-app-container,
+      .makersuite-layout,
+      .layout-wrapper[role="main"],
+      .layout-main,
+      .router-outlet-wrapper,
+      ms-prompt-renderer,
+      ms-prompt-switcher,
+      ms-chunk-editor,
+      section.chunk-editor-main
+    ) {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 auto !important;
+      height: 100% !important;
+      min-height: 0 !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 !important;
+      padding-left: 0 !important;
+      margin-left: 0 !important;
+      margin-inline-start: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is(
       mat-sidenav-content,
       .mat-drawer-content,
-      .mat-sidenav-content,
-      .layout-wrapper[role="main"]
+      .mat-sidenav-content
     ) {
       margin-left: 0 !important;
       margin-inline-start: 0 !important;
@@ -273,6 +307,7 @@
       margin: 0 !important;
       padding: 0 !important;
       border: 0 !important;
+      flex-shrink: 0 !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
@@ -283,6 +318,7 @@
       width: 340px !important;
       max-height: 78vh !important;
       visibility: hidden !important;
+      opacity: 0 !important;
       pointer-events: none !important;
       z-index: 5 !important;
       overflow-y: auto !important;
@@ -313,12 +349,45 @@
       bottom: auto !important;
       width: 380px !important;
       max-width: calc(100vw - 24px) !important;
+      height: auto !important;
       max-height: 75vh !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column),
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel :is(ms-sliding-right-panel, ms-model-carousel, ms-model-selector-v3, ms-model-selector-two-column) {
+      position: fixed !important;
+      top: 48px !important;
+      left: var(--ais-model-left, 12px) !important;
+      right: auto !important;
+      bottom: auto !important;
+      width: 380px !important;
+      max-width: calc(100vw - 24px) !important;
+      height: auto !important;
+      max-height: 75vh !important;
+      overflow-y: auto !important;
+      visibility: visible !important;
+      opacity: 1 !important;
+      pointer-events: auto !important;
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 10px !important;
+      padding: 10px !important;
+      box-sizing: border-box !important;
+      z-index: 2147483002 !important;
+      transform: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel ms-sliding-right-panel :is(ms-model-carousel, ms-model-selector-two-column) {
+      position: static !important;
+      width: 100% !important;
+      max-height: none !important;
+      border: 0 !important;
+      padding: 0 !important;
+      background: transparent !important;
+    }
+
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
       visibility: visible !important;
+      opacity: 1 !important;
       pointer-events: auto !important;
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border-strong) !important;
@@ -371,9 +440,15 @@
     html[${SCOPE_ATTR}="1"] :is(
       ms-app,
       ms-app > div,
+      .makersuite-layout,
+      .layout-wrapper[role="main"],
+      .layout-main,
       ms-prompt-switcher,
       ms-prompt-renderer,
       ms-chunk-editor,
+      section.chunk-editor-main,
+      .chat-container,
+      .chat-view-container,
       ms-chat-session,
       ms-autoscroll-container
     ) {
@@ -388,16 +463,12 @@
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-bottom-overlay,
-      .chat-bottom-overlay,
       ms-chat-session footer
     )::before,
     html[${SCOPE_ATTR}="1"] :is(
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-bottom-overlay,
-      .chat-bottom-overlay,
       ms-chat-session footer
     )::after {
       background: transparent !important;
@@ -407,76 +478,45 @@
       -webkit-mask-image: none !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(ms-app, ms-prompt-switcher, ms-chat-session, ms-autoscroll-container) {
+    html[${SCOPE_ATTR}="1"] section.chunk-editor-main > .chat-container,
+    html[${SCOPE_ATTR}="1"] section.chunk-editor-main > .chat-container > .chat-view-container,
+    html[${SCOPE_ATTR}="1"] ms-chat-session {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 0% !important;
+      min-height: 0 !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 !important;
+      overflow: hidden !important;
+      padding-top: 0 !important;
+      padding-bottom: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-autoscroll-container {
+      flex: 1 1 0% !important;
+      min-height: 0 !important;
+      overflow-y: auto !important;
       width: 100% !important;
       max-width: 100% !important;
       margin: 0 !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(
-      ms-chat-session,
-      ms-chat-session > .chat-view-container,
-      ms-chat-session > div:has(ms-autoscroll-container)
-    ) {
-      display: flex !important;
-      flex-direction: column !important;
-      flex: 1 1 auto !important;
-      min-height: calc(100dvh - 44px) !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] ms-autoscroll-container {
-      flex: 1 1 auto !important;
-      min-height: 0 !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] ms-chat-session:not(:has(ms-chat-turn)) :is(ms-autoscroll-container, .chat-session-content) {
-      display: flex !important;
-      flex-direction: column !important;
-      flex: 1 1 auto !important;
-    }
-
     html[${SCOPE_ATTR}="1"] ms-chat-session:has(ms-chat-turn) .chat-session-content {
-      padding-bottom: 140px !important;
+      padding-bottom: 24px !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(
-      ms-chat-bottom-overlay,
-      .chat-bottom-overlay,
-      ms-chat-session footer
-    ) {
-      margin-top: auto !important;
+    html[${SCOPE_ATTR}="1"] section.chunk-editor-main > footer,
+    html[${SCOPE_ATTR}="1"] ms-chat-session footer {
       flex-shrink: 0 !important;
-      padding-bottom: 16px !important;
-      pointer-events: none !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] :is(
-      ms-chat-bottom-overlay,
-      .chat-bottom-overlay,
-      ms-chat-session footer,
-      ms-chat-bottom-overlay > div,
-      ms-chat-bottom-overlay > div > div,
-      ms-chat-session footer > div,
-      ms-prompt-box
-    ) {
-      background: transparent !important;
-      background-color: transparent !important;
-      background-image: none !important;
-      mask-image: none !important;
-      -webkit-mask-image: none !important;
-      box-shadow: none !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] :is(
-      ms-chat-bottom-overlay,
-      .chat-bottom-overlay,
-      ms-chat-session footer
-    ) :is(ms-prompt-box, ms-prompt-input-wrapper, button, a, input, textarea, [role="button"], [contenteditable="true"]) {
-      pointer-events: auto !important;
-    }
-
-    html[${SCOPE_ATTR}="1"] ms-chat-session:not(:has(ms-chat-turn)) ms-prompt-box {
       margin-top: auto !important;
+      padding: 8px 20px 16px 20px !important;
+      background: var(--ais-bg) !important;
+      background-color: var(--ais-bg) !important;
+      background-image: none !important;
+      width: 100% !important;
+      box-sizing: border-box !important;
+      z-index: 3 !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(.chat-session-content, ms-prompt-box, .prompt-box-container) {
@@ -486,13 +526,26 @@
       box-sizing: border-box !important;
     }
 
+    html[${SCOPE_ATTR}="1"] ms-prompt-box {
+      background: transparent !important;
+      background-color: transparent !important;
+      background-image: none !important;
+      margin: 0 auto !important;
+    }
+
     html[${SCOPE_ATTR}="1"] ms-prompt-input-wrapper,
-    html[${SCOPE_ATTR}="1"] ms-prompt-box > div {
+    html[${SCOPE_ATTR}="1"] ms-prompt-box > div.prompt-box-container,
+    html[${SCOPE_ATTR}="1"] ms-prompt-box > div:not(.dragging-overlay) {
       background: var(--ais-surface) !important;
       background-color: var(--ais-surface) !important;
       background-image: none !important;
       border: 1px solid var(--ais-border) !important;
       border-radius: 12px !important;
+      margin: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-prompt-box > div.prompt-box-container::after {
+      display: none !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-prompt-box textarea {
@@ -591,8 +644,12 @@
       background: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       max-width: 980px !important;
+      width: 100% !important;
       margin-inline: auto !important;
       padding: 18px 20px !important;
+      overflow-y: auto !important;
+      flex: 1 1 auto !important;
+      min-height: 0 !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(ms-library-table table.mat-mdc-table, ms-library table, ms-library mat-table, ms-library .mat-mdc-table) {
@@ -1932,10 +1989,11 @@
 
   function detectAndHideStrayRightArrow() {
     if (!state.active || isLibraryRoute()) return;
-    const minRight = window.innerWidth - 84;
+    const minRight = window.innerWidth - 96;
     const maxBottom = window.innerHeight - 16;
+    const ARROW_TEXT_RE = /^(?:keyboard_arrow_down|expand_more|arrow_downward|stat_minus_1|south|chevron_right|chevron_left|expand_less|keyboard_arrow_up|⌄|▾|▼|∨|˅|›|‹)?$/i;
     const candidates = document.querySelectorAll(
-      'button, [role="button"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, svg'
+      'button, [role="button"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, svg, span, i'
     );
     for (const node of candidates) {
       if (node.hasAttribute(STRAY_ARROW_ATTR) || isExcludedNativeShellCandidate(node)) continue;
@@ -1943,7 +2001,7 @@
         continue;
       }
       const rect = node.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0 || rect.width > 52 || rect.height > 52) continue;
+      if (rect.width <= 0 || rect.height <= 0 || rect.width > 60 || rect.height > 60) continue;
       if (rect.right < minRight || rect.top <= 48 || rect.bottom >= maxBottom) continue;
 
       const isActionableTag = node.matches('button, [role="button"]');
@@ -1953,15 +2011,22 @@
       }
 
       const target = parentBtn || node;
-      if (getNonIconText(target) !== '') continue;
+      if (target.closest('ms-items-scrollbar, ms-prompt-scrollbar') && target.querySelector('.items-scrollbar-dot, .scrollbar-handle, .scrollbar-line')) {
+        continue;
+      }
 
+      const rawTxt = (target.textContent || '').replace(/\s+/g, ' ').trim();
+      const nonIconTxt = getNonIconText(target);
+      const isArrowText = ARROW_TEXT_RE.test(rawTxt);
+      if (nonIconTxt !== '' && !ARROW_TEXT_RE.test(nonIconTxt)) continue;
+
+      const fontFam = getComputedStyle(node).fontFamily || '';
+      const isSymbolFont = /(?:Symbols|Icons)/i.test(fontFam);
       const lbl = getLabel(target);
-      const iconText = (target.querySelector('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded')?.textContent || target.textContent || '').trim().toLowerCase();
-      const hasDownIcon = /^(?:keyboard_arrow_down|expand_more|arrow_downward|stat_minus_1|south|chevron_right|chevron_left)$/i.test(iconText);
       const hasSvgOnly = Boolean(target.matches('svg') || target.querySelector('svg'));
       const hasScrollHint = /\b(scroll|bottom|down|collapse|expand|chevron|arrow)\b/i.test(`${lbl} ${target.className || ''}`);
 
-      if (hasDownIcon || hasScrollHint || hasSvgOnly) {
+      if ((rawTxt !== '' && isArrowText) || isSymbolFont || hasScrollHint || hasSvgOnly || (isActionableTag && rawTxt === '')) {
         target.setAttribute(STRAY_ARROW_ATTR, '1');
       }
     }
@@ -2095,7 +2160,7 @@
     const runSettings = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel');
 
     refs.modelBtn =
-      document.querySelector('ms-model-selector button, ms-model-selector-v3 button, ms-model-selector-two-column button, button.model-selector-card') ||
+      document.querySelector('ms-model-selector button.model-selector-card, ms-model-selector button, ms-model-selector-v3 button, ms-model-selector-two-column button') ||
       (runSettings ? [...runSettings.querySelectorAll('button')].find((b) => /\bgemini\b|\bmodel\b/i.test(getLabel(b)) && !b.closest(`#${UI_IDS.TOPBAR}`)) : null) ||
       null;
 
@@ -2144,7 +2209,7 @@
 
     if (!refs.tokenEl && toolbar) {
       refs.tokenEl = [...toolbar.querySelectorAll('span, div, h3')].find((elNode) => (
-        elNode.children.length <= 1 && /\b\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\b/i.test(elNode.textContent || '')
+        elNode.children.length <= 1 &amp;&amp; /\b\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\b/i.test(elNode.textContent || '')
       )) || null;
     }
 
@@ -2192,6 +2257,11 @@
     return false;
   }
 
+  function hasOpenInlineModelPanel() {
+    const panel = document.querySelector('ms-right-side-panel ms-sliding-right-panel');
+    return Boolean(panel && panel.childElementCount > 0);
+  }
+
   function updateModelAnchorVar() {
     if (!ui.modelBtn || !document.documentElement) return;
     const rect = ui.modelBtn.getBoundingClientRect();
@@ -2203,6 +2273,11 @@
 
   function closeOpenModelPicker() {
     clearRevealMode();
+    const slidingPanel = document.querySelector('ms-right-side-panel ms-sliding-right-panel');
+    if (slidingPanel && slidingPanel.childElementCount > 0) {
+      const backBtn = slidingPanel.querySelector('button.back-button, button[aria-label*="back" i], button[aria-label*="close" i]');
+      if (backBtn && isElementUsable(backBtn)) backBtn.click();
+    }
     if (hasOpenModelOverlay()) {
       const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
@@ -2699,7 +2774,7 @@
         const rawModel = extractModelDisplayName(refs.modelBtn);
         ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''}` : 'Model';
         ui.modelBtn.disabled = !refs.modelBtn;
-        const modelOpen = document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay();
+        const modelOpen = (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' && hasOpenInlineModelPanel()) || hasOpenModelOverlay();
         ui.modelBtn.setAttribute('data-active', modelOpen ? '1' : '0');
       }
     }
@@ -3175,11 +3250,21 @@
 
       if (
         document.documentElement?.hasAttribute(REVEAL_ATTR) &&
-        !e.target.closest('ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
+        !e.target.closest('ms-sliding-right-panel, ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
         e.target !== ui.modelBtn &&
         e.target !== ui.thinkingBtn
       ) {
         clearRevealMode();
+      }
+
+      if (
+        document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' &&
+        e.target.closest('ms-model-carousel-row button.content-button, [data-test-model-alias-line-item-detail], ms-sliding-right-panel button.back-button')
+      ) {
+        setTimeout(() => {
+          clearRevealMode();
+          syncTopbarAndPopover();
+        }, 140);
       }
 
       if (state.settingsOpen && !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}`) && e.target !== ui.settingsBtn) {
@@ -3223,7 +3308,7 @@
     document.addEventListener('keydown', (e) => {
       if (!state.active) return;
       if (e.key === 'Escape') {
-        if (document.documentElement?.hasAttribute(REVEAL_ATTR)) clearRevealMode();
+        if (document.documentElement?.hasAttribute(REVEAL_ATTR) || hasOpenModelOverlay()) closeOpenModelPicker();
         if (state.settingsOpen) toggleSettingsPopover(false);
         if (state.labelEditorOpen) toggleLabelEditor(false);
         return;
