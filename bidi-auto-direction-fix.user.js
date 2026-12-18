@@ -1,8 +1,9 @@
 // ==UserScript==
-// @name         Auto RTL/LTR BiDi & Vazirmatn (Multi-Site)
+// @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      3.4.0
-// @description  First-strong-letter BiDi directionality and Vazirmatn font strictly for Persian text on Gemini, Tencent AI Studio, DeepSeek, and Together AI.
+// @version      4.0.0
+// @description  First-strong-letter BiDi directionality, lazy Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio lag-fix CSS, full-height inline turn editor, and Run settings guard.
+// @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
 // @match        https://aistudio.tencent.ai/*
 // @match        https://chat.deepseek.com/*
@@ -10,8 +11,8 @@
 // @match        https://*.together.ai/*
 // @match        https://*.together.xyz/*
 // @run-at       document-start
+// @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
-// @grant        GM.xmlHttpRequest
 // @grant        GM_addStyle
 // @connect      cdn.jsdelivr.net
 // ==/UserScript==
@@ -19,10 +20,15 @@
 (function () {
   'use strict';
 
+  const IS_AISTUDIO = location.hostname === 'aistudio.google.com';
   const IS_TENCENT_AISTUDIO = location.hostname === 'aistudio.tencent.ai';
   const IS_DEEPSEEK = location.hostname === 'chat.deepseek.com';
   const IS_REACT_CHAT = IS_TENCENT_AISTUDIO || IS_DEEPSEEK;
   const wordSet = (str) => new Set(str.split(' '));
+
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const hasExportFn = typeof exportFunction === 'function';
+  const exportFn = (fn, target = pageWin, opts) => (hasExportFn ? exportFunction(fn, target, opts) : fn);
 
   const FIRST_LETTER_RE = /\p{L}/u;
   const ALL_LETTERS_RE = /\p{L}/gu;
@@ -34,6 +40,7 @@
 
   const FONT_FAMILY_NAME = 'VazirmatnFA';
   const ARABIC_UNICODE_RANGE = 'U+0600-06FF, U+0750-077F, U+0870-08FF, U+200C-200D, U+25CC, U+FB50-FDFF, U+FE70-FEFF';
+  const FONT_RETRY_COOLDOWN_MS = 30000;
   const VAZIR_FONT_URLS = [
     'https://cdn.jsdelivr.net/npm/@fontsource-variable/vazirmatn/files/vazirmatn-arabic-wght-normal.woff2',
     'https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/variable/Vazirmatn[wght].woff2'
@@ -41,7 +48,10 @@
 
   const STYLE_ID = 'userscript-bidi-auto-fix-style';
   const FONT_STYLE_ID = 'userscript-vazirmatn-font-face-style';
-  const CHAT_CONTENT_SELECTOR = 'message-content, model-response, model-thoughts, user-query, user-query-content, .hyc-content-text, .hyc-content-md, .hyc-common-markdown, .cherry-previewer, .ds-markdown, .ds-collapsible-text';
+  const AISTUDIO_STYLE_ID = 'userscript-aistudio-ui-style';
+  const CHAT_CONTENT_SELECTOR = 'ms-cmark-node, ms-text-chunk, ms-chat-turn, message-content, model-response, model-thoughts, user-query, user-query-content, .hyc-content-text, .hyc-content-md, .hyc-common-markdown, .cherry-previewer, .ds-markdown, .ds-collapsible-text';
+  const ICON_SELECTOR = 'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, .t-icon, .ds-icon';
+  const PROMPT_COMPOSER_SELECTOR = 'ms-prompt-box, ms-prompt-input-wrapper';
 
   // :is(*, #__bidi) boosts specificity to ID level without requiring #__bidi to match.
   const CSS_RULES = `
@@ -80,6 +90,46 @@
     }
   `;
 
+  const AISTUDIO_CSS_RULES = `
+    /* Lag-fix rules adapted from fix-aistudio-lag (by xgloom) */
+    *, *::before, *::after {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      scroll-behavior: auto !important;
+    }
+    /* Full-height inline editor for ms-chat-turn only (leaves bottom prompt composer untouched) */
+    ms-chat-turn:has(textarea, [contenteditable="true"]) {
+      overflow: visible !important;
+      max-height: none !important;
+    }
+    ms-chat-turn :is(ms-autosize-textarea, ms-chunk-editor, .chunk-editor-main):has(textarea),
+    ms-chat-turn div:has(> ms-autosize-textarea),
+    ms-chat-turn div:has(> textarea) {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    ms-chat-turn ms-autosize-textarea::after {
+      max-height: none !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+    }
+    ms-chat-turn textarea {
+      max-height: none !important;
+      overflow-y: hidden !important;
+      overflow-x: hidden !important;
+      box-sizing: border-box !important;
+      padding-top: 6px !important;
+      padding-bottom: 18px !important;
+      resize: none !important;
+    }
+    ms-chat-turn [contenteditable="true"] {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+  `;
+
   const IGNORED_TAGS = wordSet('SCRIPT STYLE NOSCRIPT TEMPLATE SVG CANVAS VIDEO AUDIO IFRAME MAT-ICON MJX-CONTAINER MATH MATH-BLOCK MATH-INLINE');
   const IGNORED_CLASSES = 'material-icons material-symbols-outlined material-symbols-rounded material-symbols-sharp google-symbols google-material-icons mat-icon t-icon ds-icon ds-lottie-toggle-icon ds-markdown-cite ds-focus-ring katex MathJax math-block math-inline cdk-visually-hidden sr-only ql-clipboard hy-cherry-markdown__loading-dot'.split(' ');
   const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
@@ -108,23 +158,40 @@
   const dirtyElements = new Set();
   const pendingSettleNodes = new Set();
   const gmInjectedStyles = new Set();
+  const aiStudioHooks = { onGuard: null, onEditSync: null };
 
   let pendingSettleFullScan = false;
   let flushScheduled = false;
   let settleTimer = null;
+  let editSyncRafId = 0;
   let fontFallbackCss = null;
   let fontLoadedFace = null;
+  let fontLoadPromise = null;
+  let fontNextRetryAt = 0;
 
   const isPreWhitespace = (el) => el.nodeType === 1 && getComputedStyle(el).whiteSpace.startsWith('pre');
   const isCollapsiblePreDiv = (el) => el.tagName === 'DIV' && el.children.length === 1 && el.firstElementChild.tagName === 'SPAN' && isPreWhitespace(el.firstElementChild);
   const isPreTextHost = (el) => isPreWhitespace(el) || isCollapsiblePreDiv(el);
   const isActiveElement = (el) => el?.nodeType === 1 && !el.closest(IGNORED_SELECTOR);
+  const getIconText = (btn) => btn.querySelector(ICON_SELECTOR)?.textContent.trim().toLowerCase() || '';
 
   function setStyles(el, styles) {
     for (const [prop, val] of Object.entries(styles)) {
       if (val === null) el.style.removeProperty(prop);
       else if (el.style.getPropertyValue(prop) !== val) el.style.setProperty(prop, val, 'important');
     }
+  }
+
+  function getAccessibleLabel(el, includeText = false) {
+    const parts = ['aria-label', 'title', 'mattooltip'].map((attr) => el.getAttribute(attr) || '');
+    if (includeText) parts.push(el.textContent || '');
+    return parts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function getVisibleButtonRect(btn) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return null;
+    const rect = btn.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? rect : null;
   }
 
   function upsertStyle(root, id, cssText) {
@@ -149,18 +216,48 @@
   }
 
   function injectRootStyles(root) {
-    upsertStyle(root, STYLE_ID, CSS_RULES);
-    if (fontFallbackCss) upsertStyle(root, FONT_STYLE_ID, fontFallbackCss);
+    try { upsertStyle(root, STYLE_ID, CSS_RULES); } catch {}
+    if (IS_AISTUDIO && root === document) {
+      try { upsertStyle(root, AISTUDIO_STYLE_ID, AISTUDIO_CSS_RULES); } catch {}
+    }
+    if (fontFallbackCss) {
+      try { upsertStyle(root, FONT_STYLE_ID, fontFallbackCss); } catch {}
+    }
+  }
+
+  function applyFontFallbackCss(css) {
+    const requiresDoc = observedRoots.has(document);
+    let docSucceeded = false;
+    let anySucceeded = false;
+    for (const root of observedRoots) {
+      try {
+        const target = root instanceof Document ? (root.head || root.documentElement) : root;
+        if (!target) continue;
+        upsertStyle(root, FONT_STYLE_ID, css);
+        anySucceeded = true;
+        if (root === document) docSucceeded = true;
+      } catch {}
+    }
+    if (!requiresDoc) {
+      try {
+        if (document.head || document.documentElement) {
+          upsertStyle(document, FONT_STYLE_ID, css);
+          docSucceeded = true;
+          anySucceeded = true;
+        }
+      } catch {}
+    }
+    return requiresDoc ? docSucceeded : (docSucceeded || anySucceeded);
   }
 
   function fetchArrayBuffer(url) {
     return new Promise((resolve, reject) => {
-      const gmReq = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : (typeof GM !== 'undefined' && GM.xmlHttpRequest);
-      if (typeof gmReq !== 'function') return reject(new Error('GM_xmlhttpRequest unavailable'));
-      gmReq({
+      if (typeof GM_xmlhttpRequest !== 'function') return reject(new Error('GM_xmlhttpRequest unavailable'));
+      GM_xmlhttpRequest({
         method: 'GET',
         url,
         responseType: 'arraybuffer',
+        timeout: 15000,
         onload: (res) => (res.status >= 200 && res.status < 300 && res.response ? resolve(res.response) : reject(new Error(`HTTP ${res.status}`))),
         onerror: () => reject(new Error('Network error')),
         ontimeout: () => reject(new Error('Timeout'))
@@ -168,48 +265,62 @@
     });
   }
 
-  async function loadVazirmatnFont() {
-    if (fontLoadedFace || fontFallbackCss) {
-      if (fontLoadedFace && document.fonts && !document.fonts.has(fontLoadedFace)) {
-        try { document.fonts.add(fontLoadedFace); } catch {}
-      }
-      if (fontFallbackCss) upsertStyle(document, FONT_STYLE_ID, fontFallbackCss);
-      return;
-    }
-    for (const url of VAZIR_FONT_URLS) {
-      try {
-        const buffer = await fetchArrayBuffer(url);
+  function loadVazirmatnFont() {
+    if (fontLoadedFace || fontFallbackCss) return Promise.resolve();
+    if (fontLoadPromise) return fontLoadPromise;
+    if (performance.now() < fontNextRetryAt) return Promise.resolve();
+
+    fontLoadPromise = (async () => {
+      for (const url of VAZIR_FONT_URLS) {
         try {
-          const face = new FontFace(FONT_FAMILY_NAME, buffer, {
-            style: 'normal',
-            weight: '100 900',
-            display: 'swap',
-            unicodeRange: ARABIC_UNICODE_RANGE
-          });
-          fontLoadedFace = await face.load();
-          document.fonts.add(fontLoadedFace);
-          return;
-        } catch {
+          const buffer = await fetchArrayBuffer(url);
           const bytes = new Uint8Array(buffer);
-          let binary = '';
-          for (let i = 0; i < bytes.length; i += 0x8000) {
-            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          if (bytes.length < 4 || bytes[0] !== 0x77 || bytes[1] !== 0x4F || bytes[2] !== 0x46 || bytes[3] !== 0x32) {
+            continue;
           }
-          fontFallbackCss = `
-            @font-face {
-              font-family: '${FONT_FAMILY_NAME}';
-              src: url('data:font/woff2;base64,${btoa(binary)}') format('woff2');
-              font-weight: 100 900;
-              font-style: normal;
-              font-display: swap;
-              unicode-range: ${ARABIC_UNICODE_RANGE};
+          try {
+            if (!document.fonts) throw new Error('document.fonts unavailable');
+            const face = new FontFace(FONT_FAMILY_NAME, buffer, {
+              style: 'normal',
+              weight: '100 900',
+              display: 'swap',
+              unicodeRange: ARABIC_UNICODE_RANGE
+            });
+            const loaded = await face.load();
+            document.fonts.add(loaded);
+            fontLoadedFace = loaded;
+            return;
+          } catch {
+            // Firefox Xray/sandbox fallback when FontFace cannot cross the userscript boundary.
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
             }
-          `;
-          upsertStyle(document, FONT_STYLE_ID, fontFallbackCss);
-          return;
-        }
-      } catch {}
-    }
+            const css = `
+              @font-face {
+                font-family: '${FONT_FAMILY_NAME}';
+                src: url('data:font/woff2;base64,${btoa(binary)}') format('woff2');
+                font-weight: 100 900;
+                font-style: normal;
+                font-display: swap;
+                unicode-range: ${ARABIC_UNICODE_RANGE};
+              }
+            `;
+            if (applyFontFallbackCss(css)) {
+              fontFallbackCss = css;
+              return;
+            }
+          }
+        } catch {}
+      }
+    })().finally(() => {
+      fontLoadPromise = null;
+      if (!fontLoadedFace && !fontFallbackCss) {
+        fontNextRetryAt = performance.now() + FONT_RETRY_COOLDOWN_MS;
+      }
+    });
+
+    return fontLoadPromise;
   }
 
   const isPersianString = (str) => Boolean(str && ARABIC_SCRIPT_RE.test(str) && (PERSIAN_MARKER_RE.test(str) || !ARABIC_ONLY_RE.test(str)));
@@ -239,6 +350,7 @@
       if (el.hasAttribute('data-bidi-fa')) el.removeAttribute('data-bidi-fa');
       return;
     }
+    loadVazirmatnFont();
     if (el.isContentEditable && el.getAttribute('data-bidi-fa') !== '1') el.setAttribute('data-bidi-fa', '1');
     if (hasOverride) return;
     const computed = getComputedStyle(el).fontFamily;
@@ -424,6 +536,7 @@
       applyPersianFont(lineSpan, hasPersianText(lineSpan));
       fragment.append(lineSpan);
     }
+    // Preserve Angular comment anchors while replacing visible child nodes.
     for (const child of [...el.childNodes]) {
       if (child.nodeType !== 8) child.remove();
     }
@@ -547,6 +660,7 @@
       if (tag === 'TEXTAREA' || !NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase())) {
         safeSetDir(el, 'auto', false);
         applyPersianFont(el, isPersianString(el.value));
+        if (IS_AISTUDIO && tag === 'TEXTAREA') aiStudioHooks.onEditSync?.(el);
       }
       return;
     }
@@ -649,10 +763,39 @@
     else requestAnimationFrame(flush);
   }
 
+  function containsTrackedStyle(node, isAiDoc) {
+    if (node?.nodeType !== 1) return false;
+    if (node.tagName === 'STYLE') {
+      return node.id === STYLE_ID
+        || (isAiDoc && node.id === AISTUDIO_STYLE_ID)
+        || Boolean(fontFallbackCss && node.id === FONT_STYLE_ID);
+    }
+    if (!node.firstElementChild) return false;
+    const selector = fontFallbackCss
+      ? (isAiDoc ? `style#${STYLE_ID}, style#${AISTUDIO_STYLE_ID}, style#${FONT_STYLE_ID}` : `style#${STYLE_ID}, style#${FONT_STYLE_ID}`)
+      : (isAiDoc ? `style#${STYLE_ID}, style#${AISTUDIO_STYLE_ID}` : `style#${STYLE_ID}`);
+    return Boolean(node.querySelector(selector));
+  }
+
+  function isTurnEditorMutationNode(node) {
+    if (node?.nodeType !== 1) return false;
+    if (node.tagName === 'MS-CHAT-TURN' || node.tagName === 'TEXTAREA') return true;
+    return Boolean(node.firstElementChild && node.querySelector('ms-chat-turn, textarea'));
+  }
+
+  function scheduleEditorSync() {
+    if (editSyncRafId) return;
+    editSyncRafId = requestAnimationFrame(() => {
+      editSyncRafId = 0;
+      aiStudioHooks.onEditSync?.();
+    });
+  }
+
   function observeRoot(root) {
     if (!root || observedRoots.has(root)) return;
     observedRoots.add(root);
     injectRootStyles(root);
+    const isAiDoc = IS_AISTUDIO && root === document;
     const queueAndSettle = (el) => {
       if (!isActiveElement(el)) return;
       queueWithAncestors(el);
@@ -660,25 +803,44 @@
     };
 
     const observer = new MutationObserver((mutations) => {
+      let guardChanged = false;
+      let styleRemoved = false;
+      let needEditorSync = false;
       for (const m of mutations) {
         if (m.type === 'characterData') {
           queueAndSettle(m.target.parentElement);
         } else if (m.type === 'attributes') {
-          if (isActiveElement(m.target)) {
-            dirtyElements.add(m.target);
-            if (m.attributeName === 'contenteditable') scheduleSettleScan(false, m.target);
+          if (m.attributeName === 'dir' || m.attributeName === 'contenteditable') {
+            if (isActiveElement(m.target)) {
+              dirtyElements.add(m.target);
+              if (m.attributeName === 'contenteditable') scheduleSettleScan(false, m.target);
+            }
+          } else if (isAiDoc) {
+            guardChanged = true;
           }
         } else if (m.type === 'childList') {
+          if (isAiDoc) {
+            guardChanged = true;
+            if (!needEditorSync && m.target.closest?.('ms-chat-turn')) needEditorSync = true;
+          }
           queueAndSettle(m.target);
           for (const added of m.addedNodes) {
+            if (isAiDoc && !needEditorSync && isTurnEditorMutationNode(added)) needEditorSync = true;
             if (isActiveElement(added)) {
               scanSubtree(added, false);
               scheduleSettleScan(false, added);
             }
           }
+          for (const removed of m.removedNodes) {
+            if (!styleRemoved && containsTrackedStyle(removed, isAiDoc)) styleRemoved = true;
+            if (isAiDoc && !needEditorSync && isTurnEditorMutationNode(removed)) needEditorSync = true;
+          }
         }
       }
+      if (styleRemoved) injectRootStyles(root);
       if (dirtyElements.size) scheduleFlush();
+      if (guardChanged) aiStudioHooks.onGuard?.();
+      if (needEditorSync) scheduleEditorSync();
     });
 
     observer.observe(root, {
@@ -686,16 +848,271 @@
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['dir', 'contenteditable']
+      attributeFilter: isAiDoc
+        ? ['dir', 'contenteditable', 'class', 'style', 'hidden', 'aria-hidden', 'inert']
+        : ['dir', 'contenteditable']
     });
     if (root instanceof ShadowRoot) scanSubtree(root, true);
   }
 
+  function initRunSettingsGuard() {
+    const SAVE_SETTLE_MS = 3000;
+    const NAV_CLICK_WINDOW_MS = 2000;
+    const MANUAL_TOGGLE_WINDOW_MS = 450;
+    const CLOSE_RETRY_COOLDOWN_MS = 120;
+    const MAX_AUTO_CLOSES_PER_SAVE = 5;
+
+    let armed = false;
+    let lastUrl = location.href;
+    let saveTransitionAt = 0;
+    let lastNavClickAt = 0;
+    let lastPossibleToggleAt = 0;
+    let lastAutoCloseAt = 0;
+    let autoCloseCount = 0;
+    let checkScheduled = false;
+    let settleDisarmTimer = null;
+
+    const getPath = (urlStr) => {
+      try { return new URL(urlStr, location.origin).pathname; } catch { return location.pathname; }
+    };
+    const isUnsavedUrl = (urlStr) => /^(?:\/|\/(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getPath(urlStr));
+    const isSavedUrl = (urlStr) => /\/prompts\/(?!new_chat(?:\/|$))[^/?#]+/i.test(getPath(urlStr));
+
+    function disarm() {
+      armed = false;
+      saveTransitionAt = 0;
+      autoCloseCount = 0;
+      clearTimeout(settleDisarmTimer);
+      settleDisarmTimer = null;
+    }
+
+    function schedulePostSaveDisarm() {
+      clearTimeout(settleDisarmTimer);
+      settleDisarmTimer = setTimeout(() => {
+        settleDisarmTimer = null;
+        if (armed && saveTransitionAt && !findRunSettingsPanel()) disarm();
+      }, SAVE_SETTLE_MS);
+    }
+
+    function findCloseButtonInHeader(headerEl) {
+      let iconMatch = null;
+      let rightmostMatch = null;
+      let maxRight = -Infinity;
+      for (const btn of headerEl.querySelectorAll('button, [role="button"]')) {
+        const rect = getVisibleButtonRect(btn);
+        if (!rect) continue;
+        const label = getAccessibleLabel(btn);
+        if (/\b(close|dismiss|hide)\b/.test(label) && !/\bcode\b/.test(label)) return btn;
+        const iconText = getIconText(btn);
+        const btnText = btn.textContent.trim().toLowerCase();
+        if (!iconMatch && (/^(close|clear)$/.test(iconText) || /^(close|×|✕)$/.test(btnText))) {
+          iconMatch = btn;
+        }
+        if (rect.width <= 64 && !/\bget\s*code\b/.test(btnText) && rect.right > maxRight) {
+          maxRight = rect.right;
+          rightmostMatch = btn;
+        }
+      }
+      return iconMatch || rightmostMatch;
+    }
+
+    function findRunSettingsPanel() {
+      if (!document.body) return null;
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let textNode; (textNode = walker.nextNode());) {
+        if (textNode.nodeValue.trim().toLowerCase() !== 'run settings') continue;
+        const heading = textNode.parentElement;
+        if (!heading || heading.closest('button, [role="button"], a, nav, [role="tooltip"], .cdk-overlay-container, textarea, [contenteditable]') || heading.closest(CHAT_CONTENT_SELECTOR)) {
+          continue;
+        }
+        let headerRow = null;
+        let closeBtn = null;
+        for (let curr = heading.parentElement; curr && curr !== document.body && curr !== document.documentElement; curr = curr.parentElement) {
+          if (curr.getBoundingClientRect().height > 140) break;
+          const btn = findCloseButtonInHeader(curr);
+          if (btn) {
+            headerRow = curr;
+            closeBtn = btn;
+            break;
+          }
+        }
+        if (!headerRow || !closeBtn) continue;
+        for (let panel = headerRow; panel && panel !== document.body && panel !== document.documentElement; panel = panel.parentElement) {
+          const rect = panel.getBoundingClientRect();
+          if (rect.width >= 180 && rect.height >= 200 && rect.right > 0 && rect.left < window.innerWidth - 10) {
+            const style = getComputedStyle(panel);
+            if (style.display !== 'none' && style.visibility !== 'hidden' && panel.getAttribute('aria-hidden') !== 'true' && !panel.hasAttribute('inert')) {
+              return { panel, heading, closeBtn };
+            }
+            return null;
+          }
+        }
+      }
+      return null;
+    }
+
+    function isNavigationClickTarget(target) {
+      const anchor = target.closest('a[href]');
+      if (anchor && anchor.getAttribute('href') && anchor.getAttribute('href') !== '#') return true;
+      if (target.closest('nav, [role="navigation"]')) return true;
+      const btn = target.closest('button, [role="button"], [role="listitem"], [role="menuitem"]');
+      if (!btn) return false;
+      if (/\b(new chat|new prompt|create prompt|my library|history)\b/.test(getAccessibleLabel(btn, true))) return true;
+      const rect = btn.getBoundingClientRect();
+      return rect.width > 0 && rect.left < 320 && rect.top > 56 && !btn.closest('textarea, [contenteditable]');
+    }
+
+    function getManualToggleKind(btn) {
+      if (!btn || btn.closest('textarea, [contenteditable], form, ms-prompt-input-wrapper')) return 'none';
+      const label = getAccessibleLabel(btn, true);
+      if (/\b(run|send|submit|save|stop|cancel|copy|share|more)\b/.test(label) && !/run settings/.test(label)) return 'none';
+      if (/(run settings|open settings|toggle.*settings|settings panel|tune|sliders|system instructions)/.test(label)) return 'certain';
+      const rect = btn.getBoundingClientRect();
+      return rect.width > 0 && rect.top < 160 && rect.left > window.innerWidth * 0.5 ? 'possible' : 'none';
+    }
+
+    function handleUrlChange(source) {
+      const nextUrl = location.href;
+      if (nextUrl === lastUrl) return;
+      const prevUrl = lastUrl;
+      lastUrl = nextUrl;
+      if (!armed) return;
+      if (isUnsavedUrl(nextUrl) || source === 'popstate' || performance.now() - lastNavClickAt < NAV_CLICK_WINDOW_MS) {
+        disarm();
+        return;
+      }
+      if (isUnsavedUrl(prevUrl) && isSavedUrl(nextUrl)) {
+        saveTransitionAt = performance.now();
+        schedulePostSaveDisarm();
+        scheduleCheck();
+      }
+    }
+
+    function checkAndEnforce() {
+      checkScheduled = false;
+      handleUrlChange('observer');
+      if (!armed) return;
+      const info = findRunSettingsPanel();
+      if (!info) return;
+      const now = performance.now();
+      if ((!saveTransitionAt && now - lastPossibleToggleAt < MANUAL_TOGGLE_WINDOW_MS) || autoCloseCount >= MAX_AUTO_CLOSES_PER_SAVE) {
+        disarm();
+        return;
+      }
+      if (now - lastAutoCloseAt < CLOSE_RETRY_COOLDOWN_MS) {
+        setTimeout(() => { if (armed) scheduleCheck(); }, CLOSE_RETRY_COOLDOWN_MS);
+        return;
+      }
+      lastAutoCloseAt = now;
+      autoCloseCount += 1;
+      info.closeBtn.click();
+      if (saveTransitionAt) schedulePostSaveDisarm();
+    }
+
+    function scheduleCheck() {
+      if (checkScheduled || !armed) return;
+      checkScheduled = true;
+      Promise.resolve().then(checkAndEnforce);
+    }
+
+    try {
+      const pageHist = pageWin.history;
+      for (const method of ['pushState', 'replaceState']) {
+        const orig = pageHist?.[method];
+        if (typeof orig === 'function') {
+          pageHist[method] = exportFn(function () {
+            const res = orig.apply(pageHist, arguments);
+            handleUrlChange(method);
+            return res;
+          }, pageHist);
+        }
+      }
+    } catch {}
+
+    for (const ev of ['popstate', 'hashchange']) {
+      window.addEventListener(ev, () => handleUrlChange(ev), true);
+    }
+
+    document.addEventListener('click', (e) => {
+      if (!e.isTrusted || e.target?.nodeType !== 1) return;
+      if (isNavigationClickTarget(e.target)) lastNavClickAt = performance.now();
+      const info = findRunSettingsPanel();
+      const clickedBtn = e.target.closest('button, [role="button"]');
+      if (info) {
+        if (clickedBtn && (clickedBtn === info.closeBtn || info.closeBtn.contains(clickedBtn)) && isUnsavedUrl(location.href)) {
+          disarm();
+          armed = true;
+        }
+        return;
+      }
+      if (armed && clickedBtn) {
+        const kind = getManualToggleKind(clickedBtn);
+        if (kind === 'certain') disarm();
+        else if (kind === 'possible') lastPossibleToggleAt = performance.now();
+      }
+    }, true);
+
+    aiStudioHooks.onGuard = () => {
+      if (location.href !== lastUrl) handleUrlChange('observer');
+      if (armed) scheduleCheck();
+    };
+  }
+
+  function initAiStudioTurnEditor() {
+    const isTurnEditorTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest('ms-chat-turn') && !el.closest(PROMPT_COMPOSER_SELECTOR);
+
+    function syncTurnEditorTextarea(ta) {
+      if (!isTurnEditorTextarea(ta) || !ta.isConnected) return;
+      ta.style.setProperty('max-height', 'none', 'important');
+      ta.style.setProperty('overflow-y', 'hidden', 'important');
+      ta.style.setProperty('height', 'auto', 'important');
+      const needed = Math.max(ta.scrollHeight + 8, 48);
+      ta.style.setProperty('height', `${needed}px`, 'important');
+      if (ta.scrollTop !== 0) ta.scrollTop = 0;
+    }
+
+    function syncAllTurnEditors() {
+      for (const ta of document.querySelectorAll('ms-chat-turn textarea')) {
+        syncTurnEditorTextarea(ta);
+      }
+    }
+
+    aiStudioHooks.onEditSync = (el) => {
+      if (!el) syncAllTurnEditors();
+      else if (isTurnEditorTextarea(el)) syncTurnEditorTextarea(el);
+    };
+
+    document.addEventListener('click', (e) => {
+      if (e.target?.nodeType === 1 && e.target.closest('ms-chat-turn')) {
+        requestAnimationFrame(syncAllTurnEditors);
+      }
+    }, true);
+    document.addEventListener('focusin', (e) => {
+      if (isTurnEditorTextarea(e.target)) syncTurnEditorTextarea(e.target);
+    }, true);
+    document.addEventListener('input', (e) => {
+      if (isTurnEditorTextarea(e.target)) syncTurnEditorTextarea(e.target);
+    }, true);
+    window.addEventListener('resize', () => {
+      requestAnimationFrame(syncAllTurnEditors);
+    }, { passive: true });
+
+    if (document.body) syncAllTurnEditors();
+    else document.addEventListener('DOMContentLoaded', syncAllTurnEditors, { once: true });
+  }
+
   function init() {
     if (!document.documentElement) return;
-    loadVazirmatnFont();
+    injectRootStyles(document);
+    if (IS_AISTUDIO) {
+      initRunSettingsGuard();
+      initAiStudioTurnEditor();
+    }
     observeRoot(document);
     scanSubtree(document.documentElement, true);
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => injectRootStyles(document), { once: true });
+    }
 
     document.addEventListener('change', (e) => {
       if (e.target?.tagName === 'SELECT') processElement(e.target, false);
