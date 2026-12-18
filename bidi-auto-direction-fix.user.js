@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      4.0.0
-// @description  First-strong-letter BiDi directionality, lazy Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio lag-fix CSS, full-height inline turn editor, and Run settings guard.
+// @version      4.1.0
+// @description  First-strong-letter BiDi directionality, lazy Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio lag-fix CSS, full-height inline turn editor, Run settings guard, and new-chat defaults persistence.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
 // @match        https://aistudio.tencent.ai/*
@@ -14,6 +14,8 @@
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      cdn.jsdelivr.net
 // ==/UserScript==
 
@@ -25,6 +27,31 @@
   const IS_DEEPSEEK = location.hostname === 'chat.deepseek.com';
   const IS_REACT_CHAT = IS_TENCENT_AISTUDIO || IS_DEEPSEEK;
   const wordSet = (str) => new Set(str.split(' '));
+
+  // Editable AI Studio selector/label block for new-chat defaults persistence.
+  // Update these if Google changes AI Studio's markup or labels.
+  const AISTUDIO_DEFAULTS_CONFIG = {
+    storeKey: 'aistudio_new_chat_defaults_v1',
+    applyDelayMs: 650,
+    captureCooldownMs: 450,
+    sysInstrDebounceMs: 350,
+    selectors: {
+      runSettingsPanel: 'ms-run-settings',
+      rightSidePanel: 'ms-right-side-panel',
+      toggleRunSettingsBtn: 'button[aria-label="Toggle run settings panel"]',
+      modelSelector: 'ms-model-selector',
+      modelRowPrefix: 'model-carousel-row-',
+      modelSearchInput: 'input[aria-label="Search"], input[placeholder*="search for a model" i]',
+      modelClosePanelBtn: 'button[aria-label="Close panel"]',
+      thinkingSelect: 'ms-thinking-level-setting mat-select, ms-thinking-budget-setting mat-select, mat-select[aria-label*="thinking" i]',
+      selectPanel: '.mat-mdc-select-panel',
+      selectOption: 'mat-option',
+      systemInstructionsPanel: 'ms-system-instructions-panel, ms-system-instructions',
+      systemInstructionsTextarea: 'textarea[aria-label*="system instruction" i]',
+      switchBtn: 'button[role="switch"]'
+    },
+    skipToolRe: /\b(structured\s*outputs?|function\s*calling)\b/i
+  };
 
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const hasExportFn = typeof exportFunction === 'function';
@@ -158,7 +185,13 @@
   const dirtyElements = new Set();
   const pendingSettleNodes = new Set();
   const gmInjectedStyles = new Set();
-  const aiStudioHooks = { onGuard: null, onEditSync: null };
+  const urlChangeListeners = new Set();
+  const aiStudioHooks = {
+    onGuard: null,
+    onEditSync: null,
+    checkUrlChange: null,
+    isApplyingDefaults: () => false
+  };
 
   let pendingSettleFullScan = false;
   let flushScheduled = false;
@@ -169,11 +202,19 @@
   let fontLoadPromise = null;
   let fontNextRetryAt = 0;
 
+  const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const isPreWhitespace = (el) => el.nodeType === 1 && getComputedStyle(el).whiteSpace.startsWith('pre');
   const isCollapsiblePreDiv = (el) => el.tagName === 'DIV' && el.children.length === 1 && el.firstElementChild.tagName === 'SPAN' && isPreWhitespace(el.firstElementChild);
   const isPreTextHost = (el) => isPreWhitespace(el) || isCollapsiblePreDiv(el);
   const isActiveElement = (el) => el?.nodeType === 1 && !el.closest(IGNORED_SELECTOR);
   const getIconText = (btn) => btn.querySelector(ICON_SELECTOR)?.textContent.trim().toLowerCase() || '';
+
+  const getUrlPath = (urlStr) => {
+    try { return new URL(urlStr, location.origin).pathname; } catch { return location.pathname; }
+  };
+  const isUnsavedAiStudioUrl = (urlStr) => /^(?:\/|\/(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getUrlPath(urlStr));
+  const isSavedAiStudioUrl = (urlStr) => /\/prompts\/(?!new_chat(?:\/|$))[^/?#]+/i.test(getUrlPath(urlStr));
 
   function setStyles(el, styles) {
     for (const [prop, val] of Object.entries(styles)) {
@@ -185,13 +226,28 @@
   function getAccessibleLabel(el, includeText = false) {
     const parts = ['aria-label', 'title', 'mattooltip'].map((attr) => el.getAttribute(attr) || '');
     if (includeText) parts.push(el.textContent || '');
-    return parts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    return normText(parts.join(' ')).toLowerCase();
+  }
+
+  function isElementVisible(el) {
+    if (!el?.isConnected || el.nodeType !== 1) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && el.getAttribute('aria-hidden') !== 'true' && !el.hasAttribute('inert');
   }
 
   function getVisibleButtonRect(btn) {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return null;
     const rect = btn.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 ? rect : null;
+  }
+
+  function stripIconsText(el) {
+    if (!el) return '';
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll(ICON_SELECTOR).forEach((n) => n.remove());
+    return normText(clone.textContent);
   }
 
   function upsertStyle(root, id, cssText) {
@@ -839,7 +895,10 @@
       }
       if (styleRemoved) injectRootStyles(root);
       if (dirtyElements.size) scheduleFlush();
-      if (guardChanged) aiStudioHooks.onGuard?.();
+      if (guardChanged) {
+        aiStudioHooks.checkUrlChange?.('observer');
+        aiStudioHooks.onGuard?.();
+      }
       if (needEditorSync) scheduleEditorSync();
     });
 
@@ -855,6 +914,39 @@
     if (root instanceof ShadowRoot) scanSubtree(root, true);
   }
 
+  function initAiStudioUrlNotifier() {
+    let lastUrl = location.href;
+    const notify = (source) => {
+      const nextUrl = location.href;
+      if (nextUrl === lastUrl) return;
+      const prevUrl = lastUrl;
+      lastUrl = nextUrl;
+      for (const fn of urlChangeListeners) {
+        try { fn(prevUrl, nextUrl, source); } catch {}
+      }
+    };
+
+    try {
+      const pageHist = pageWin.history;
+      for (const method of ['pushState', 'replaceState']) {
+        const orig = pageHist?.[method];
+        if (typeof orig === 'function') {
+          pageHist[method] = exportFn(function () {
+            const res = orig.apply(pageHist, arguments);
+            notify(method);
+            return res;
+          }, pageHist);
+        }
+      }
+    } catch {}
+
+    for (const ev of ['popstate', 'hashchange']) {
+      window.addEventListener(ev, () => notify(ev), true);
+    }
+
+    aiStudioHooks.checkUrlChange = notify;
+  }
+
   function initRunSettingsGuard() {
     const SAVE_SETTLE_MS = 3000;
     const NAV_CLICK_WINDOW_MS = 2000;
@@ -863,7 +955,6 @@
     const MAX_AUTO_CLOSES_PER_SAVE = 5;
 
     let armed = false;
-    let lastUrl = location.href;
     let saveTransitionAt = 0;
     let lastNavClickAt = 0;
     let lastPossibleToggleAt = 0;
@@ -871,12 +962,6 @@
     let autoCloseCount = 0;
     let checkScheduled = false;
     let settleDisarmTimer = null;
-
-    const getPath = (urlStr) => {
-      try { return new URL(urlStr, location.origin).pathname; } catch { return location.pathname; }
-    };
-    const isUnsavedUrl = (urlStr) => /^(?:\/|\/(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getPath(urlStr));
-    const isSavedUrl = (urlStr) => /\/prompts\/(?!new_chat(?:\/|$))[^/?#]+/i.test(getPath(urlStr));
 
     function disarm() {
       armed = false;
@@ -971,17 +1056,13 @@
       return rect.width > 0 && rect.top < 160 && rect.left > window.innerWidth * 0.5 ? 'possible' : 'none';
     }
 
-    function handleUrlChange(source) {
-      const nextUrl = location.href;
-      if (nextUrl === lastUrl) return;
-      const prevUrl = lastUrl;
-      lastUrl = nextUrl;
+    function handleUrlChange(prevUrl, nextUrl, source) {
       if (!armed) return;
-      if (isUnsavedUrl(nextUrl) || source === 'popstate' || performance.now() - lastNavClickAt < NAV_CLICK_WINDOW_MS) {
+      if (isUnsavedAiStudioUrl(nextUrl) || source === 'popstate' || performance.now() - lastNavClickAt < NAV_CLICK_WINDOW_MS) {
         disarm();
         return;
       }
-      if (isUnsavedUrl(prevUrl) && isSavedUrl(nextUrl)) {
+      if (isUnsavedAiStudioUrl(prevUrl) && isSavedAiStudioUrl(nextUrl)) {
         saveTransitionAt = performance.now();
         schedulePostSaveDisarm();
         scheduleCheck();
@@ -990,8 +1071,7 @@
 
     function checkAndEnforce() {
       checkScheduled = false;
-      handleUrlChange('observer');
-      if (!armed) return;
+      if (!armed || aiStudioHooks.isApplyingDefaults?.()) return;
       const info = findRunSettingsPanel();
       if (!info) return;
       const now = performance.now();
@@ -1015,23 +1095,7 @@
       Promise.resolve().then(checkAndEnforce);
     }
 
-    try {
-      const pageHist = pageWin.history;
-      for (const method of ['pushState', 'replaceState']) {
-        const orig = pageHist?.[method];
-        if (typeof orig === 'function') {
-          pageHist[method] = exportFn(function () {
-            const res = orig.apply(pageHist, arguments);
-            handleUrlChange(method);
-            return res;
-          }, pageHist);
-        }
-      }
-    } catch {}
-
-    for (const ev of ['popstate', 'hashchange']) {
-      window.addEventListener(ev, () => handleUrlChange(ev), true);
-    }
+    urlChangeListeners.add(handleUrlChange);
 
     document.addEventListener('click', (e) => {
       if (!e.isTrusted || e.target?.nodeType !== 1) return;
@@ -1039,7 +1103,7 @@
       const info = findRunSettingsPanel();
       const clickedBtn = e.target.closest('button, [role="button"]');
       if (info) {
-        if (clickedBtn && (clickedBtn === info.closeBtn || info.closeBtn.contains(clickedBtn)) && isUnsavedUrl(location.href)) {
+        if (clickedBtn && (clickedBtn === info.closeBtn || info.closeBtn.contains(clickedBtn)) && isUnsavedAiStudioUrl(location.href)) {
           disarm();
           armed = true;
         }
@@ -1053,9 +1117,656 @@
     }, true);
 
     aiStudioHooks.onGuard = () => {
-      if (location.href !== lastUrl) handleUrlChange('observer');
       if (armed) scheduleCheck();
     };
+  }
+
+  function initAiStudioNewChatDefaults() {
+    const CFG = AISTUDIO_DEFAULTS_CONFIG;
+    const SEL = CFG.selectors;
+    const EMPTY_DEFAULTS = () => ({ model: null, thinkingLevel: null, systemInstructions: null, tools: {} });
+
+    let visitSeq = 0;
+    let appliedVisitSeq = 0;
+    let isApplying = false;
+    let userTouchedPanel = false;
+    let captureCooldownUntil = 0;
+    let applyTimer = null;
+    let activeRunToken = 0;
+
+    let sysInstrSaveTimer = null;
+    let pendingSysInstrValue = null;
+    let lastSysInstrTriggerAt = 0;
+    let thinkingWatchToken = 0;
+
+    aiStudioHooks.isApplyingDefaults = () => isApplying;
+
+    function loadDefaults() {
+      try {
+        const raw = typeof GM_getValue === 'function' ? GM_getValue(CFG.storeKey, null) : null;
+        if (!raw || typeof raw !== 'object') return EMPTY_DEFAULTS();
+        const model = raw.model && typeof raw.model === 'object' && (raw.model.id || raw.model.label)
+          ? { id: typeof raw.model.id === 'string' ? raw.model.id : '', label: typeof raw.model.label === 'string' ? raw.model.label : '' }
+          : null;
+        const thinkingLevel = typeof raw.thinkingLevel === 'string' && raw.thinkingLevel.trim() ? raw.thinkingLevel.trim() : null;
+        const systemInstructions = typeof raw.systemInstructions === 'string' ? raw.systemInstructions : null;
+        const tools = {};
+        if (raw.tools && typeof raw.tools === 'object') {
+          for (const [k, v] of Object.entries(raw.tools)) {
+            if (typeof v === 'boolean' && k && !CFG.skipToolRe.test(k)) tools[k] = v;
+          }
+        }
+        return { model, thinkingLevel, systemInstructions, tools };
+      } catch {
+        return EMPTY_DEFAULTS();
+      }
+    }
+
+    function saveDefaults(next) {
+      try {
+        if (typeof GM_setValue === 'function') {
+          GM_setValue(CFG.storeKey, {
+            model: next.model ? { id: next.model.id || '', label: next.model.label || '' } : null,
+            thinkingLevel: typeof next.thinkingLevel === 'string' ? next.thinkingLevel : null,
+            systemInstructions: typeof next.systemInstructions === 'string' ? next.systemInstructions : null,
+            tools: { ...(next.tools || {}) }
+          });
+        }
+      } catch {}
+    }
+
+    function updateDefaults(mutator) {
+      const current = loadDefaults();
+      if (mutator(current) !== false) saveDefaults(current);
+    }
+
+    function hasAnySavedDefault(d) {
+      return Boolean(d.model || d.thinkingLevel || d.systemInstructions !== null || Object.keys(d.tools).length > 0);
+    }
+
+    function canCapture() {
+      return !isApplying && performance.now() >= captureCooldownUntil && isUnsavedAiStudioUrl(location.href);
+    }
+
+    function waitFor(fn, timeoutMs = 6000) {
+      try {
+        const nowVal = fn();
+        if (nowVal) return Promise.resolve(nowVal);
+      } catch {}
+      return new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        let obs = null;
+        const finish = (val) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          obs?.disconnect();
+          resolve(val || null);
+        };
+        obs = new MutationObserver(() => {
+          try {
+            const val = fn();
+            if (val) finish(val);
+          } catch {}
+        });
+        obs.observe(document.body || document.documentElement, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['aria-checked', 'aria-expanded', 'aria-hidden', 'disabled', 'class', 'style', 'inert']
+        });
+        timer = setTimeout(() => finish(null), timeoutMs);
+      });
+    }
+
+    function setNativeValue(el, value, proto) {
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, String(value));
+      else el.value = String(value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function getRunSettingsPanel() {
+      const panel = document.querySelector(SEL.runSettingsPanel);
+      return panel && isElementVisible(panel) ? panel : null;
+    }
+
+    function getVisibleSelectPanels() {
+      return [...document.querySelectorAll(SEL.selectPanel)].filter(isElementVisible);
+    }
+
+    function readSelectValue(sel) {
+      const holder = sel.querySelector('.mat-mdc-select-value-text')
+        || sel.querySelector('.mat-mdc-select-value')
+        || sel.querySelector('mat-select-trigger')
+        || sel;
+      const clone = holder.cloneNode(true);
+      clone.querySelectorAll('mat-option, .mat-mdc-select-min-line ~ *').forEach((n) => n.remove());
+      return normText(clone.textContent);
+    }
+
+    function findThinkingSelect(panel) {
+      const scope = panel || document;
+      const direct = scope.querySelector(SEL.thinkingSelect);
+      if (direct) return direct;
+      for (const sel of scope.querySelectorAll('mat-select')) {
+        if (/thinking/i.test(sel.getAttribute('aria-label') || '')) return sel;
+      }
+      return null;
+    }
+
+    function getModelDisplayText(box) {
+      if (!box) return '';
+      const trigger = box.querySelector('button') || box;
+      return stripIconsText(trigger);
+    }
+
+    function normalizeToolKey(label) {
+      const key = normText(label).toLowerCase();
+      if (key === 'browse the url context') return 'url context';
+      return key;
+    }
+
+    function getSwitchLabel(btn) {
+      const aria = normText(btn.getAttribute('aria-label'));
+      if (aria) return aria;
+      const row = btn.closest('div, li, label');
+      if (!row) return '';
+      const clone = row.cloneNode(true);
+      clone.querySelectorAll(`${ICON_SELECTOR}, button, [role="switch"]`).forEach((n) => n.remove());
+      return normText(clone.textContent);
+    }
+
+    function isSwitchDisabled(btn) {
+      return Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true' || /--disabled/.test(btn.className || ''));
+    }
+
+    function findToolsSectionContainer(panel) {
+      if (!panel) return null;
+      const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+      for (let node; (node = walker.nextNode());) {
+        if (!/^tools$/i.test(normText(node.nodeValue))) continue;
+        const heading = node.parentElement;
+        if (!heading || heading.closest('button, [role="button"], [role="switch"], a, input, textarea, mat-select')) continue;
+        for (let curr = heading.parentElement; curr && curr !== panel; curr = curr.parentElement) {
+          const switches = curr.querySelectorAll(SEL.switchBtn);
+          if (switches.length > 0) return curr;
+        }
+      }
+      return null;
+    }
+
+    function getToolSwitches(panel) {
+      if (!panel) return [];
+      const container = findToolsSectionContainer(panel) || panel;
+      const found = new Set();
+      const result = [];
+      for (const btn of container.querySelectorAll(SEL.switchBtn)) {
+        if (found.has(btn)) continue;
+        const label = getSwitchLabel(btn);
+        if (!label || CFG.skipToolRe.test(label)) continue;
+        if (!findToolsSectionContainer(panel)) {
+          if (!/(grounding|google search|code execution|url context|maps|browse)/i.test(label)) continue;
+        }
+        found.add(btn);
+        result.push({ btn, label, key: normalizeToolKey(label) });
+      }
+      return result;
+    }
+
+    function isSystemInstructionsTextarea(el) {
+      if (!el || el.tagName !== 'TEXTAREA') return false;
+      if (el.closest('ms-chat-turn') || el.closest(PROMPT_COMPOSER_SELECTOR)) return false;
+      if (/system\s*instruction/i.test(el.getAttribute('aria-label') || '')) return true;
+      if (el.closest(SEL.systemInstructionsPanel)) return true;
+      const dialog = el.closest('mat-dialog-container, [role="dialog"]');
+      if (dialog && (performance.now() - lastSysInstrTriggerAt < 10000 || /system\s*instruction/i.test(dialog.textContent || ''))) {
+        return true;
+      }
+      return false;
+    }
+
+    function flushSystemInstructionsSave() {
+      if (sysInstrSaveTimer) {
+        clearTimeout(sysInstrSaveTimer);
+        sysInstrSaveTimer = null;
+      }
+      if (pendingSysInstrValue === null) return;
+      const val = pendingSysInstrValue;
+      pendingSysInstrValue = null;
+      updateDefaults((d) => { d.systemInstructions = val; });
+    }
+
+    async function closeSelectOverlays() {
+      const backdrop = document.querySelector('.cdk-overlay-backdrop');
+      if (backdrop) backdrop.click();
+      for (const target of [document, document.body]) {
+        target?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+        target?.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      }
+      await waitFor(() => !getVisibleSelectPanels().length, 1200);
+    }
+
+    async function closeModelPickerIfOpen() {
+      const closeBtn = document.querySelector(SEL.modelClosePanelBtn);
+      if (closeBtn && isElementVisible(closeBtn)) {
+        closeBtn.click();
+        await sleep(250);
+        return;
+      }
+      const search = document.querySelector(SEL.modelSearchInput);
+      if (search && isElementVisible(search)) {
+        await closeSelectOverlays();
+      }
+    }
+
+    async function openRunSettingsIfNeeded() {
+      const existing = getRunSettingsPanel();
+      if (existing) return { panel: existing, openedByScript: false };
+      const appeared = await waitFor(() => getRunSettingsPanel(), 1400);
+      if (appeared) return { panel: appeared, openedByScript: false };
+      const toggle = await waitFor(() => {
+        const b = document.querySelector(SEL.toggleRunSettingsBtn);
+        return b && isElementVisible(b) ? b : null;
+      }, 2500);
+      if (!toggle) return { panel: null, openedByScript: false };
+      toggle.click();
+      const opened = await waitFor(() => getRunSettingsPanel(), 5000);
+      return { panel: opened, openedByScript: Boolean(opened) };
+    }
+
+    async function closeRunSettingsPanel(panel) {
+      if (!panel) return;
+      for (const btn of panel.querySelectorAll('button, [role="button"]')) {
+        if (!isElementVisible(btn)) continue;
+        const label = getAccessibleLabel(btn);
+        const icon = getIconText(btn);
+        if ((/\b(close|dismiss|hide)\b/.test(label) && !/\bcode\b/.test(label)) || icon === 'close') {
+          btn.click();
+          const gone = await waitFor(() => !getRunSettingsPanel(), 2000);
+          if (gone) return;
+          break;
+        }
+      }
+      const toggle = document.querySelector(SEL.toggleRunSettingsBtn);
+      if (toggle && isElementVisible(toggle) && getRunSettingsPanel()) {
+        toggle.click();
+        await waitFor(() => !getRunSettingsPanel(), 2000);
+      }
+    }
+
+    function matchesModelDisplay(box, modelDef) {
+      const current = getModelDisplayText(box).toLowerCase();
+      if (!current) return false;
+      const shortId = modelDef.id ? modelDef.id.replace(/^models\//, '').toLowerCase() : '';
+      if (shortId && current.includes(shortId)) return true;
+      if (modelDef.label && current === modelDef.label.toLowerCase()) return true;
+      if (modelDef.label && current.includes(modelDef.label.toLowerCase())) return true;
+      return false;
+    }
+
+    function findModelRow(modelDef) {
+      if (modelDef.id) {
+        const shortId = modelDef.id.replace(/^models\//, '');
+        const byFull = document.getElementById(`${SEL.modelRowPrefix}${modelDef.id}`);
+        if (byFull) return byFull;
+        const byShort = document.getElementById(`${SEL.modelRowPrefix}${shortId}`);
+        if (byShort) return byShort;
+      }
+      const targetLabel = (modelDef.label || modelDef.id.replace(/^models\//, '')).toLowerCase();
+      if (!targetLabel) return null;
+      const candidates = document.querySelectorAll(`[id^="${SEL.modelRowPrefix}"]`);
+      for (const row of candidates) {
+        const text = stripIconsText(row).toLowerCase();
+        if (text === targetLabel || text.startsWith(`${targetLabel} `) || text.includes(targetLabel)) return row;
+      }
+      return null;
+    }
+
+    async function applyModel(modelDef, runToken) {
+      if (!modelDef) return false;
+      const box = await waitFor(() => document.querySelector(SEL.modelSelector), 4000);
+      if (!box || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return false;
+      if (matchesModelDisplay(box, modelDef)) return false;
+
+      const trigger = box.querySelector('button') || box;
+      trigger.click();
+      const search = await waitFor(() => {
+        const s = document.querySelector(SEL.modelSearchInput);
+        return s && isElementVisible(s) ? s : null;
+      }, 5000);
+      if (!search) {
+        await closeModelPickerIfOpen();
+        console.info('[BiDi/AIStudio] Model search input not found; skipping saved model.');
+        return false;
+      }
+
+      const query = modelDef.id || modelDef.label;
+      setNativeValue(search, query, HTMLInputElement.prototype);
+      let row = await waitFor(() => findModelRow(modelDef), 3500);
+      if (!row && modelDef.id && modelDef.label && modelDef.label !== query) {
+        setNativeValue(search, modelDef.label, HTMLInputElement.prototype);
+        row = await waitFor(() => findModelRow(modelDef), 2500);
+      }
+      if (!row) {
+        await closeModelPickerIfOpen();
+        console.info('[BiDi/AIStudio] Saved model unavailable; skipping:', query);
+        return false;
+      }
+
+      row.click();
+      await waitFor(() => matchesModelDisplay(document.querySelector(SEL.modelSelector), modelDef), 4000);
+      await closeModelPickerIfOpen();
+      await sleep(650);
+      return true;
+    }
+
+    async function applyThinkingLevel(targetLevel, panel, runToken) {
+      if (!targetLevel) return;
+      const sel = await waitFor(() => findThinkingSelect(panel || getRunSettingsPanel()), 3000);
+      if (!sel || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+      if (sel.getAttribute('aria-disabled') === 'true' || sel.hasAttribute('disabled')) return;
+      const current = readSelectValue(sel);
+      if (current.toLowerCase() === targetLevel.toLowerCase()) return;
+
+      if (getVisibleSelectPanels().length) await closeSelectOverlays();
+      sel.click();
+      const options = await waitFor(() => {
+        const panels = getVisibleSelectPanels();
+        if (!panels.length) return null;
+        const opts = [...panels[panels.length - 1].querySelectorAll(SEL.selectOption)];
+        return opts.length ? opts : null;
+      }, 3500);
+      if (!options) {
+        await closeSelectOverlays();
+        return;
+      }
+      const match = options.find((o) => normText(o.textContent).toLowerCase() === targetLevel.toLowerCase());
+      if (!match) {
+        await closeSelectOverlays();
+        console.info('[BiDi/AIStudio] Saved thinking level unavailable; skipping:', targetLevel);
+        return;
+      }
+      match.click();
+      await waitFor(() => !getVisibleSelectPanels().length, 2500);
+      await sleep(150);
+    }
+
+    async function applySystemInstructions(targetText, panel, runToken) {
+      if (targetText === null || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+      const scope = panel || document;
+      const inlineTa = [...scope.querySelectorAll(SEL.systemInstructionsTextarea)].find(isElementVisible);
+      if (inlineTa) {
+        if (inlineTa.value !== targetText) {
+          setNativeValue(inlineTa, targetText, HTMLTextAreaElement.prototype);
+          inlineTa.dispatchEvent(new Event('blur', { bubbles: true }));
+          await sleep(150);
+        }
+        return;
+      }
+
+      // Avoid flashing the System instructions dialog on every fresh chat when saved value is empty.
+      if (targetText === '') return;
+
+      const host = scope.querySelector(SEL.systemInstructionsPanel);
+      const triggerBtn = host?.querySelector('button, [role="button"]');
+      if (!triggerBtn || !isElementVisible(triggerBtn)) return;
+
+      triggerBtn.click();
+      const dialogTa = await waitFor(() => {
+        const candidates = [
+          ...document.querySelectorAll(`mat-dialog-container textarea, [role="dialog"] textarea, ${SEL.systemInstructionsTextarea}`)
+        ];
+        return candidates.find((ta) => isElementVisible(ta) && !ta.closest('ms-chat-turn') && !ta.closest(PROMPT_COMPOSER_SELECTOR)) || null;
+      }, 3500);
+      if (!dialogTa) return;
+
+      if (dialogTa.value !== targetText) {
+        setNativeValue(dialogTa, targetText, HTMLTextAreaElement.prototype);
+        dialogTa.dispatchEvent(new Event('blur', { bubbles: true }));
+        await sleep(150);
+      }
+
+      const dialog = dialogTa.closest('mat-dialog-container, [role="dialog"]');
+      if (dialog) {
+        let closed = false;
+        for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
+          if (!isElementVisible(btn)) continue;
+          const label = getAccessibleLabel(btn, true);
+          if (/^(save|done|apply|ok)$/.test(label)) {
+            btn.click();
+            closed = Boolean(await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500));
+            if (closed) break;
+          }
+        }
+        if (!closed) {
+          for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
+            if (!isElementVisible(btn)) continue;
+            if (/\b(close|dismiss)\b/.test(getAccessibleLabel(btn)) || getIconText(btn) === 'close') {
+              btn.click();
+              closed = Boolean(await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500));
+              if (closed) break;
+            }
+          }
+        }
+        if (!closed) await closeSelectOverlays();
+      }
+    }
+
+    async function applyTools(savedTools, panel, runToken) {
+      const entries = Object.entries(savedTools || {});
+      if (!entries.length || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+      const switches = getToolSwitches(panel || getRunSettingsPanel());
+      for (const { btn, key } of switches) {
+        if (runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+        if (!Object.prototype.hasOwnProperty.call(savedTools, key)) continue;
+        if (isSwitchDisabled(btn)) continue;
+        const want = Boolean(savedTools[key]);
+        const isOn = () => btn.getAttribute('aria-checked') === 'true';
+        if (isOn() === want) continue;
+        btn.click();
+        await waitFor(() => (isOn() === want ? true : null), 1500);
+        await sleep(80);
+      }
+    }
+
+    async function applyDefaultsForCurrentVisit(expectedVisit) {
+      if (isApplying || expectedVisit !== visitSeq || appliedVisitSeq === expectedVisit) return;
+      if (!isUnsavedAiStudioUrl(location.href)) return;
+      const defaults = loadDefaults();
+      if (!hasAnySavedDefault(defaults)) {
+        appliedVisitSeq = expectedVisit;
+        return;
+      }
+
+      const runToken = ++activeRunToken;
+      isApplying = true;
+      userTouchedPanel = false;
+      appliedVisitSeq = expectedVisit;
+      let openedByScript = false;
+      let panel = null;
+
+      try {
+        const ready = await waitFor(() => document.querySelector(`${SEL.runSettingsPanel}, ${SEL.toggleRunSettingsBtn}, ${SEL.rightSidePanel}`), 8000);
+        if (!ready || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+
+        const opened = await openRunSettingsIfNeeded();
+        panel = opened.panel;
+        openedByScript = opened.openedByScript;
+        if (!panel || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+
+        await sleep(250);
+        if (defaults.model) {
+          const changedModel = await applyModel(defaults.model, runToken);
+          if (runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+          if (changedModel || !getRunSettingsPanel()) {
+            const reopened = await openRunSettingsIfNeeded();
+            panel = reopened.panel || panel;
+            if (reopened.openedByScript) openedByScript = true;
+          }
+        }
+
+        await applyThinkingLevel(defaults.thinkingLevel, panel, runToken);
+        await applySystemInstructions(defaults.systemInstructions, panel, runToken);
+        await applyTools(defaults.tools, panel, runToken);
+      } finally {
+        if (openedByScript && !userTouchedPanel && isUnsavedAiStudioUrl(location.href)) {
+          await sleep(180);
+          const livePanel = getRunSettingsPanel();
+          if (livePanel && !userTouchedPanel) await closeRunSettingsPanel(livePanel);
+        }
+        isApplying = false;
+        captureCooldownUntil = performance.now() + CFG.captureCooldownMs;
+      }
+    }
+
+    function scheduleVisitApply(delayMs = CFG.applyDelayMs) {
+      if (!isUnsavedAiStudioUrl(location.href)) return;
+      const expectedVisit = visitSeq;
+      clearTimeout(applyTimer);
+      applyTimer = setTimeout(() => {
+        applyTimer = null;
+        applyDefaultsForCurrentVisit(expectedVisit);
+      }, delayMs);
+    }
+
+    function startNewChatVisit(delayMs = CFG.applyDelayMs) {
+      visitSeq += 1;
+      activeRunToken += 1;
+      clearTimeout(applyTimer);
+      applyTimer = null;
+      scheduleVisitApply(delayMs);
+    }
+
+    function watchThinkingSelectChange(sel) {
+      if (!sel || !canCapture()) return;
+      const before = readSelectValue(sel);
+      const token = ++thinkingWatchToken;
+      const startedAt = performance.now();
+      const poll = () => {
+        if (token !== thinkingWatchToken || !isUnsavedAiStudioUrl(location.href) || isApplying) return;
+        const after = sel.isConnected ? readSelectValue(sel) : '';
+        if (!getVisibleSelectPanels().length) {
+          if (after && after !== before && canCapture()) {
+            updateDefaults((d) => { d.thinkingLevel = after; });
+          }
+          return;
+        }
+        if (performance.now() - startedAt < 15000) setTimeout(poll, 160);
+      };
+      setTimeout(poll, 220);
+    }
+
+    urlChangeListeners.add((prevUrl, nextUrl) => {
+      if (isUnsavedAiStudioUrl(prevUrl) && !isUnsavedAiStudioUrl(nextUrl)) {
+        flushSystemInstructionsSave();
+      }
+      if (isUnsavedAiStudioUrl(nextUrl)) {
+        startNewChatVisit(CFG.applyDelayMs);
+      } else {
+        activeRunToken += 1;
+        clearTimeout(applyTimer);
+        applyTimer = null;
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.isTrusted || e.target?.nodeType !== 1) return;
+      const target = e.target;
+
+      // Detect New chat clicks even when URL stays /prompts/new_chat.
+      const newChatBtn = target.closest('button, a, [role="button"]');
+      if (newChatBtn && /\b(new chat|new prompt|create prompt)\b/i.test(getAccessibleLabel(newChatBtn, true)) && !newChatBtn.closest(CHAT_CONTENT_SELECTOR)) {
+        flushSystemInstructionsSave();
+        startNewChatVisit(550);
+        return;
+      }
+
+      if (isApplying && (target.closest(SEL.toggleRunSettingsBtn) || target.closest(SEL.runSettingsPanel))) {
+        userTouchedPanel = true;
+        return;
+      }
+
+      if (!canCapture()) return;
+
+      // System instructions dialog trigger tracking.
+      if (target.closest(SEL.systemInstructionsPanel)) {
+        lastSysInstrTriggerAt = performance.now();
+      }
+
+      // Model picker row selection.
+      const modelRow = target.closest(`[id^="${SEL.modelRowPrefix}"]`);
+      if (modelRow) {
+        const modelId = modelRow.id.slice(SEL.modelRowPrefix.length).trim();
+        const rowLabel = stripIconsText(modelRow);
+        setTimeout(() => {
+          if (!canCapture()) return;
+          const displayLabel = getModelDisplayText(document.querySelector(SEL.modelSelector)) || rowLabel;
+          if (modelId || displayLabel) {
+            updateDefaults((d) => { d.model = { id: modelId, label: displayLabel }; });
+          }
+        }, 420);
+        return;
+      }
+
+      // Thinking level mat-select opened by user.
+      const clickedSelect = target.closest('mat-select');
+      if (clickedSelect && clickedSelect === findThinkingSelect(getRunSettingsPanel())) {
+        watchThinkingSelectChange(clickedSelect);
+        return;
+      }
+
+      // Tools toggle switch clicked by user.
+      const sw = target.closest(SEL.switchBtn);
+      if (sw && !isSwitchDisabled(sw)) {
+        const panel = getRunSettingsPanel();
+        if (panel && panel.contains(sw)) {
+          const toolEntry = getToolSwitches(panel).find((t) => t.btn === sw);
+          if (toolEntry) {
+            setTimeout(() => {
+              if (!canCapture() || !sw.isConnected || isSwitchDisabled(sw)) return;
+              const isOn = sw.getAttribute('aria-checked') === 'true';
+              updateDefaults((d) => { d.tools[toolEntry.key] = isOn; });
+            }, 90);
+          }
+        }
+      }
+    }, true);
+
+    document.addEventListener('keydown', (e) => {
+      if (!e.isTrusted || !canCapture()) return;
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const sel = e.target?.closest?.('mat-select');
+        if (sel && sel === findThinkingSelect(getRunSettingsPanel())) {
+          watchThinkingSelectChange(sel);
+        }
+      }
+    }, true);
+
+    const onSysInstrEdit = (e) => {
+      if (!e.isTrusted || !canCapture()) return;
+      if (!isSystemInstructionsTextarea(e.target)) return;
+      pendingSysInstrValue = e.target.value;
+      clearTimeout(sysInstrSaveTimer);
+      sysInstrSaveTimer = setTimeout(flushSystemInstructionsSave, CFG.sysInstrDebounceMs);
+    };
+    document.addEventListener('input', onSysInstrEdit, true);
+    document.addEventListener('change', onSysInstrEdit, true);
+    document.addEventListener('focusout', (e) => {
+      if (isSystemInstructionsTextarea(e.target)) flushSystemInstructionsSave();
+    }, true);
+
+    window.addEventListener('pagehide', flushSystemInstructionsSave, true);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushSystemInstructionsSave();
+    }, true);
+
+    if (isUnsavedAiStudioUrl(location.href)) {
+      startNewChatVisit(CFG.applyDelayMs);
+    }
   }
 
   function initAiStudioTurnEditor() {
@@ -1105,7 +1816,9 @@
     if (!document.documentElement) return;
     injectRootStyles(document);
     if (IS_AISTUDIO) {
+      initAiStudioUrlNotifier();
       initRunSettingsGuard();
+      initAiStudioNewChatDefaults();
       initAiStudioTurnEditor();
     }
     observeRoot(document);
