@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.4.3
-// @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
+// @version      2.0.0
+// @description  Streamlines Google AI Studio prompts and library into a minimal dark workspace with a grouped single-row top bar, dynamic multi-account dropdown, persistent per-model thinking and tool defaults, native Share dialog compatibility, and automatic lazy-loaded Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
 // @noframes
@@ -35,7 +35,7 @@
   const UI_IDS = {
     TOPBAR: 'ais-topbar',
     SETTINGS_POPOVER: 'ais-settings-popover',
-    LABEL_EDITOR: 'ais-label-editor'
+    ACCOUNT_POPOVER: 'ais-account-popover'
   };
 
   const SCOPE_ATTR = 'data-ais-active';
@@ -44,22 +44,26 @@
   const REVEAL_ATTR = 'data-ais-reveal';
   const SYS_SYNC_ATTR = 'data-ais-syncing-sys';
   const MORE_SYNC_ATTR = 'data-ais-probing-more';
+  const THINKING_SYNC_ATTR = 'data-ais-probing-thinking';
+  const ACCT_SYNC_ATTR = 'data-ais-probing-acct';
   const NATIVE_NAV_ATTR = 'data-ais-native-navbar';
   const NATIVE_TOOLBAR_ATTR = 'data-ais-native-toolbar';
   const ZERO_STATE_ATTR = 'data-ais-zero-state';
   const STRAY_ARROW_ATTR = 'data-ais-stray-arrow';
   const LIBRARY_FLEX_ATTR = 'data-ais-library-flex';
+  const RATE_LIMIT_ATTR = 'data-ais-rate-limit';
+  const RATE_LIMIT_CTA_ATTR = 'data-ais-rate-limit-cta';
   const UI_IGNORE_CLASS = 'ais-ui-ignore';
-  const ACCOUNT_SLOTS = [0, 1, 2, 3, 4, 5];
 
   const wordSet = (str) => new Set(str.split(' '));
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const stripGmailSuffix = (str) => (typeof str === 'string' ? str.replace(/@gmail\.com$/i, '').trim() : '');
 
-  const SCOPED_ROUTE_RE = /^\/(?:u\/[0-5]\/)?(?:prompts(?:\/.*)?|library(?:\/.*)?)$/i;
-  const NEW_CHAT_ROUTE_RE = /^\/(?:u\/[0-5]\/)?prompts\/new_chat(?:\/.*)?$/i;
-  const LIBRARY_ROUTE_RE = /^\/(?:u\/[0-5]\/)?library(?:\/.*)?$/i;
-  const ACCOUNT_SLOT_RE = /^\/u\/([0-5])(?:\/|$)/;
+  const SCOPED_ROUTE_RE = /^\/(?:u\/\d+\/)?(?:prompts(?:\/.*)?|library(?:\/.*)?)$/i;
+  const NEW_CHAT_ROUTE_RE = /^\/(?:u\/\d+\/)?prompts\/new_chat(?:\/.*)?$/i;
+  const LIBRARY_ROUTE_RE = /^\/(?:u\/\d+\/)?library(?:\/.*)?$/i;
+  const ACCOUNT_SLOT_RE = /^\/u\/(\d+)(?:\/|$)/;
+  const SLOT_KEY_RE = /^\d+$/;
 
   const isScopedRoute = (path = location.pathname) => SCOPED_ROUTE_RE.test(path);
   const isNewChatRoute = (path = location.pathname) => NEW_CHAT_ROUTE_RE.test(path);
@@ -67,7 +71,7 @@
   const getActiveSlot = (path = location.pathname) => {
     const m = ACCOUNT_SLOT_RE.exec(path);
     const n = m ? Number(m[1]) : 0;
-    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : 0;
+    return Number.isInteger(n) && n >= 0 ? n : 0;
   };
   const stripSlotPrefix = (path = location.pathname) => {
     const stripped = path.replace(/^\/u\/\d+(?=\/|$)/, '');
@@ -93,24 +97,65 @@
     } catch {}
   }
 
+  // Migrates v1.4.3 accounts dynamically (keeps populated slots only, no 0-5 limit).
   function loadAccountsState() {
     const raw = gmGet(STORAGE_KEYS.ACCOUNTS, null);
-    const base = {};
-    for (const s of ACCOUNT_SLOTS) {
-      const entry = raw && typeof raw === 'object' ? raw[String(s)] : null;
-      base[String(s)] = {
-        captured: typeof entry?.captured === 'string' ? entry.captured : '',
-        custom: typeof entry?.custom === 'string' ? entry.custom : ''
-      };
+    const out = {};
+    if (raw && typeof raw === 'object') {
+      for (const key of Object.keys(raw)) {
+        if (!SLOT_KEY_RE.test(key)) continue;
+        const entry = raw[key];
+        const captured = typeof entry?.captured === 'string' ? entry.captured.trim() : '';
+        const custom = typeof entry?.custom === 'string' ? entry.custom.trim() : '';
+        if (captured || custom) {
+          out[key] = { captured, custom };
+        }
+      }
     }
-    return base;
+    return out;
   }
 
+  // Migrates v1.4.3 prefs while adding null (native-default) tool defaults and per-model thinking map.
   function loadPrefsState() {
     const raw = gmGet(STORAGE_KEYS.PREFS, null);
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const thinkingByModel = {};
+    if (obj.thinkingByModel && typeof obj.thinkingByModel === 'object') {
+      for (const [k, v] of Object.entries(obj.thinkingByModel)) {
+        if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+          thinkingByModel[k.trim().toLowerCase()] = v.trim();
+        }
+      }
+    }
     return {
-      keepChat: Boolean(raw && typeof raw === 'object' && raw.keepChat)
+      keepChat: Boolean(obj.keepChat),
+      groundingDefault: typeof obj.groundingDefault === 'boolean' ? obj.groundingDefault : null,
+      urlContextDefault: typeof obj.urlContextDefault === 'boolean' ? obj.urlContextDefault : null,
+      thinkingByModel
     };
+  }
+
+  function saveAccountsState() {
+    gmSet(STORAGE_KEYS.ACCOUNTS, state.accounts);
+  }
+
+  function savePrefsState() {
+    gmSet(STORAGE_KEYS.PREFS, state.prefs);
+  }
+
+  function getSortedAccountSlots() {
+    const active = getActiveSlot();
+    const keys = new Set(Object.keys(state.accounts).filter((k) => SLOT_KEY_RE.test(k)));
+    if (!state.signingOut) keys.add(String(active));
+    return [...keys].map(Number).sort((a, b) => a - b);
+  }
+
+  function ensureActiveSlotRegistered() {
+    if (!state.active || state.signingOut) return;
+    const key = String(getActiveSlot());
+    if (!state.accounts[key]) {
+      state.accounts[key] = { captured: '', custom: '' };
+    }
   }
 
   const state = {
@@ -128,15 +173,31 @@
     sysSyncToken: 0,
     sysDrawerTa: null,
     settingsOpen: false,
-    labelEditorOpen: false,
+    accountOpen: false,
+    accountManageMode: false,
+    signOutConfirmArmed: false,
+    signingOut: false,
+    signOutTimer: null,
     resetConfirmArmed: false,
-    newChatAppliedKey: '',
-    newChatRetries: 0,
+    newChatToken: 0,
+    newChatToolsAppliedKey: '',
+    newChatSysAppliedKey: '',
+    newChatAppliedModels: new Set(),
     newChatTimer: null,
+    lastNewChatModelId: '',
     lastRunSettingsClickTs: 0,
     runSettingsOpenedByScript: false,
     revealTimer: null,
     modelRevealOpenedAt: 0,
+    accountRevealOpenedAt: 0,
+    nativeNavInertEl: null,
+    nativeNavHadInert: false,
+    thinkingSyncRunning: false,
+    thinkingSyncToken: 0,
+    thinkingOptionsModelId: '',
+    thinkingOptions: [],
+    thinkingMode: 'none',
+    thinkingNote: '',
     moreMenuBusy: false,
     moreProbeRunning: false,
     moreProbeTimer: null,
@@ -167,7 +228,8 @@
       sysPromptTa: null,
       groundingBtn: null,
       urlContextBtn: null,
-      thinkingSelect: null
+      thinkingSelect: null,
+      thinkingBudgetEl: null
     }
   };
 
@@ -189,6 +251,7 @@
       --ais-accent: #82aaff;
       --ais-accent-bg: rgba(130, 170, 255, 0.14);
       --ais-danger: #f7768e;
+      --ais-danger-bg: rgba(247, 118, 142, 0.14);
       --ais-ok: #73daca;
       background: var(--ais-bg) !important;
       height: 100dvh !important;
@@ -264,6 +327,9 @@
       ms-chat-bottom-overlay,
       ms-frozen-lake-overlay,
       ms-scroll-to-bottom,
+      button[aria-label*="scroll to bottom" i],
+      button[aria-label*="jump to bottom" i],
+      .scroll-to-bottom-button,
       [data-test-id*="scroll-to-bottom" i],
       [class*="scroll-to-bottom" i],
       [class*="scroll-bottom" i],
@@ -378,7 +444,7 @@
       opacity: 0 !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${MORE_SYNC_ATTR}="1"] :is(
+    html[${SCOPE_ATTR}="1"]:is([${MORE_SYNC_ATTR}="1"], [${THINKING_SYNC_ATTR}="1"], [${ACCT_SYNC_ATTR}="1"]) :is(
       .cdk-overlay-container,
       .cdk-overlay-backdrop,
       .cdk-overlay-pane
@@ -386,6 +452,10 @@
       visibility: hidden !important;
       pointer-events: none !important;
       opacity: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"]:is([${THINKING_SYNC_ATTR}="1"], [${REVEAL_ATTR}="thinking"]) .cdk-overlay-pane:has(mat-tooltip-component, .mat-mdc-tooltip, .mdc-tooltip) {
+      display: none !important;
     }
 
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
@@ -463,21 +533,84 @@
       opacity: 1 !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
+    /* Anchored fallback when a model uses a thinking-budget slider or select probing is unavailable. */
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(
+      ms-right-side-panel,
+      ms-right-side-panel > .content-container,
+      ms-run-settings,
+      ms-run-settings .settings-items-wrapper,
+      ms-run-settings .scrollable-area,
+      ms-prompt-run-settings-switcher,
+      ms-prompt-run-settings
+    ) {
+      transform: none !important;
+      filter: none !important;
+      contain: none !important;
+      clip-path: none !important;
+      overflow: visible !important;
+      opacity: 1 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] ms-right-side-panel :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
+      position: fixed !important;
+      top: var(--ais-thinking-top, 180px) !important;
+      left: var(--ais-thinking-left, 360px) !important;
+      right: auto !important;
+      bottom: auto !important;
+      width: 280px !important;
+      max-width: calc(100vw - 24px) !important;
+      max-height: 70dvh !important;
+      overflow-y: auto !important;
       visibility: visible !important;
       opacity: 1 !important;
       pointer-events: auto !important;
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border-strong) !important;
       border-radius: 10px !important;
-      padding: 10px !important;
-      max-height: 75dvh !important;
-      overflow-y: auto !important;
+      padding: 12px !important;
       box-sizing: border-box !important;
+      z-index: 2147483003 !important;
+      transform: none !important;
+    }
+
+    /* Native Google account switcher reveal ("Google account menu"). */
+    html[${SCOPE_ATTR}="1"]:is([${REVEAL_ATTR}="account"], [${ACCT_SYNC_ATTR}="1"]) :is(ms-navbar-v2, ms-navbar, [${NATIVE_NAV_ATTR}="1"]) {
+      display: block !important;
+      position: fixed !important;
+      top: 0 !important;
+      right: 0 !important;
+      left: auto !important;
+      width: 0 !important;
+      height: 0 !important;
+      overflow: visible !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+      z-index: 2147483002 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="account"] .cdk-overlay-pane:has(.ms-account-switcher-panel) {
+      position: fixed !important;
+      top: 48px !important;
+      right: 12px !important;
+      left: auto !important;
+      bottom: auto !important;
+      margin: 0 !important;
+      transform: none !important;
+      z-index: 2147483003 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="account"] .ms-account-switcher-panel {
+      background: var(--ais-surface) !important;
+      color: var(--ais-text) !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      border-radius: 12px !important;
+      opacity: 1 !important;
+      visibility: visible !important;
+      pointer-events: auto !important;
     }
 
     html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(.mat-mdc-select-panel, .mat-mdc-menu-panel) {
-      z-index: 2147483002 !important;
+      z-index: 2147483004 !important;
     }
 
     html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid) {
@@ -628,7 +761,7 @@
     }
 
     html[${SCOPE_ATTR}="1"] .chat-session-content {
-      padding: 12px 20px 8px !important;
+      padding: 14px 20px 10px !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-prompt-box {
@@ -676,8 +809,8 @@
       background: transparent !important;
       border: 1px solid transparent !important;
       border-radius: 10px !important;
-      margin-bottom: 10px !important;
-      padding: 10px 14px !important;
+      margin-bottom: 12px !important;
+      padding: 12px 16px !important;
       position: relative !important;
     }
 
@@ -685,6 +818,30 @@
     html[${SCOPE_ATTR}="1"] ms-chat-turn:has([data-turn-role="User"]) {
       background: var(--ais-surface) !important;
       border-color: var(--ais-border) !important;
+    }
+
+    /* Fix empty rounded pill under collapsed Thought bar and other turns without idle buttons. */
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .turn-footer,
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .turn-footer > * {
+      background: transparent !important;
+      background-color: transparent !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .turn-footer:not(:has(button)) {
+      display: none !important;
+      padding: 0 !important;
+      min-height: 0 !important;
+      height: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .chat-turn-container:is(:hover, :focus-within) .turn-footer {
+      display: flex !important;
+      height: auto !important;
+      padding: 4px 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-chat-turn.thought-activity-host .chat-turn-container {
+      padding-bottom: 4px !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-chat-turn :is(.actions.hover-or-edit, ms-chat-turn-options) {
@@ -699,10 +856,58 @@
       pointer-events: auto !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(model-thoughts, ms-thought-chunk, ms-agent-activity-steps, ms-agent-activity-steps .natural-trace) {
+    /* Single clean border for Thought / activity containers (no nested double border). */
+    html[${SCOPE_ATTR}="1"] :is(model-thoughts, ms-thought-chunk, ms-agent-activity-steps .natural-trace) {
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border) !important;
       border-radius: 8px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-agent-activity-steps:not(:has(.natural-trace)) {
+      background: var(--ais-surface) !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 8px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-agent-activity-steps:has(.natural-trace) {
+      background: transparent !important;
+      border: 0 !important;
+    }
+
+    /* Restyle rate-limit card: keep quota/reset timer visible, remove rainbow border, mute upgrade CTA. */
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_ATTR}="1"] {
+      background: var(--ais-surface) !important;
+      background-image: none !important;
+      border: 1px solid var(--ais-border) !important;
+      border-radius: 10px !important;
+      box-shadow: none !important;
+      color: var(--ais-text) !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_ATTR}="1"]::before,
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_ATTR}="1"]::after {
+      display: none !important;
+      background: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_ATTR}="1"] > :is(div, section, article) {
+      background: transparent !important;
+      background-image: none !important;
+      border-color: transparent !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_CTA_ATTR}="1"] {
+      background: transparent !important;
+      background-image: none !important;
+      border: 1px solid var(--ais-border) !important;
+      color: var(--ais-muted) !important;
+      font-weight: 500 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] [${RATE_LIMIT_CTA_ATTR}="1"]:hover {
+      background: var(--ais-hover) !important;
+      border-color: var(--ais-border-strong) !important;
+      color: var(--ais-text) !important;
     }
 
     html[${SCOPE_ATTR}="1"] pre,
@@ -930,13 +1135,42 @@
       color: var(--ais-muted) !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(.mat-mdc-menu-panel, .mat-mdc-select-panel, .mat-mdc-dialog-surface, [role="menu"], [role="listbox"], [role="dialog"]) {
+    /* Dark theme for native menus/dialogs, explicitly excluding Google Drive Share dialogs. */
+    html[${SCOPE_ATTR}="1"] :is(
+      .mat-mdc-menu-panel,
+      .mat-mdc-select-panel,
+      .mat-mdc-dialog-surface,
+      [role="menu"],
+      [role="listbox"],
+      [role="dialog"]:not(.shr-bb-shr-cb):not([guidedhelpid="drive_share_dialog"])
+    ) {
       background: var(--ais-surface) !important;
       color: var(--ais-text) !important;
       border: 1px solid var(--ais-border-strong) !important;
       border-radius: 8px !important;
     }
 
+    /* Keep Google Drive Share loading dialog and cross-origin iframe wrapper in native light/transparent styling. */
+    html[${SCOPE_ATTR}="1"] .shr-bb-shr-cb:not(.shr-ce-shr-de-shr-c-shr-d-shr-cb) {
+      color-scheme: light !important;
+      background: #ffffff !important;
+      color: #1f1f1f !important;
+      border: 1px solid #dadce0 !important;
+      border-radius: 8px !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is([guidedhelpid="drive_share_dialog"], .shr-ce-shr-de-shr-c-shr-d-shr-cb) {
+      color-scheme: light !important;
+      background: transparent !important;
+      border: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] :is([guidedhelpid="drive_share_dialog"], .shr-ce-shr-de-shr-c-shr-d-shr-cb) iframe {
+      color-scheme: light !important;
+      background: transparent !important;
+    }
+
+    /* Grouped single-row top bar: nav tabs (left), chat controls (center), account dropdown (right). */
     #ais-topbar {
       position: fixed !important;
       top: 0 !important;
@@ -944,11 +1178,11 @@
       right: 0 !important;
       height: 44px !important;
       z-index: 2147483000 !important;
-      display: flex !important;
+      display: grid !important;
+      grid-template-columns: 1fr auto 1fr !important;
       align-items: center !important;
-      justify-content: space-between !important;
-      gap: 8px !important;
-      padding: 0 12px !important;
+      gap: 12px !important;
+      padding: 0 14px !important;
       background: var(--ais-bg) !important;
       border-bottom: 1px solid var(--ais-border) !important;
       color: var(--ais-text) !important;
@@ -958,37 +1192,99 @@
       user-select: none !important;
     }
 
-    #ais-topbar .ais-group {
+    #ais-topbar .ais-zone {
+      display: flex !important;
+      align-items: center !important;
+      gap: 6px !important;
+      min-width: 0 !important;
+    }
+
+    #ais-topbar .ais-zone-left {
+      justify-self: start !important;
+      gap: 4px !important;
+    }
+
+    #ais-topbar .ais-zone-center {
+      justify-self: center !important;
+      overflow-x: auto !important;
+      scrollbar-width: none !important;
+      max-width: 100% !important;
+      gap: 8px !important;
+    }
+
+    #ais-topbar .ais-zone-center::-webkit-scrollbar {
+      display: none !important;
+    }
+
+    #ais-topbar .ais-zone-right {
+      justify-self: end !important;
+      flex-shrink: 0 !important;
+    }
+
+    #ais-topbar .ais-cluster {
       display: flex !important;
       align-items: center !important;
       gap: 5px !important;
       min-width: 0 !important;
     }
 
-    #ais-topbar .ais-group-left {
-      overflow-x: auto !important;
-      scrollbar-width: none !important;
+    #ais-topbar .ais-vsep {
+      width: 1px !important;
+      height: 18px !important;
+      background: var(--ais-border) !important;
+      flex-shrink: 0 !important;
+      margin: 0 2px !important;
     }
 
-    #ais-topbar .ais-group-left::-webkit-scrollbar {
-      display: none !important;
+    @media screen and (max-width: 920px) {
+      #ais-topbar {
+        display: flex !important;
+        justify-content: space-between !important;
+        gap: 8px !important;
+        padding: 0 10px !important;
+      }
+      #ais-topbar .ais-zone-center {
+        flex: 1 1 auto !important;
+      }
     }
 
-    #ais-topbar .ais-group-right {
+    .ais-nav-tab {
+      appearance: none !important;
+      position: relative !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      height: 30px !important;
+      padding: 0 10px !important;
+      border: 0 !important;
+      border-radius: 6px !important;
+      background: transparent !important;
+      color: var(--ais-muted) !important;
+      font: 500 12.5px/1 Inter, system-ui, sans-serif !important;
+      white-space: nowrap !important;
+      cursor: pointer !important;
       flex-shrink: 0 !important;
     }
 
-    #ais-topbar .ais-acct-strip {
-      display: flex !important;
-      align-items: center !important;
-      gap: 4px !important;
-      overflow-x: auto !important;
-      scrollbar-width: none !important;
-      max-width: 46vw !important;
+    .ais-nav-tab:hover {
+      background: var(--ais-surface) !important;
+      color: var(--ais-text) !important;
     }
 
-    #ais-topbar .ais-acct-strip::-webkit-scrollbar {
-      display: none !important;
+    .ais-nav-tab[data-active="1"] {
+      color: var(--ais-text) !important;
+      background: var(--ais-surface) !important;
+    }
+
+    .ais-nav-tab[data-active="1"]::after {
+      content: "" !important;
+      position: absolute !important;
+      left: 8px !important;
+      right: 8px !important;
+      bottom: -7px !important;
+      height: 2px !important;
+      border-radius: 2px !important;
+      background: var(--ais-accent) !important;
     }
 
     .ais-btn {
@@ -996,10 +1292,10 @@
       display: inline-flex !important;
       align-items: center !important;
       justify-content: center !important;
-      gap: 4px !important;
+      gap: 5px !important;
       height: 28px !important;
-      padding: 0 9px !important;
-      border-radius: 6px !important;
+      padding: 0 10px !important;
+      border-radius: 7px !important;
       border: 1px solid var(--ais-border) !important;
       background: var(--ais-surface) !important;
       color: var(--ais-text) !important;
@@ -1007,6 +1303,7 @@
       white-space: nowrap !important;
       cursor: pointer !important;
       flex-shrink: 0 !important;
+      box-sizing: border-box !important;
     }
 
     .ais-btn:hover:not(:disabled) {
@@ -1015,7 +1312,7 @@
     }
 
     .ais-btn:disabled {
-      opacity: 0.45 !important;
+      opacity: 0.48 !important;
       cursor: not-allowed !important;
     }
 
@@ -1025,47 +1322,130 @@
       color: #dbe6ff !important;
     }
 
-    .ais-btn.ais-acct-btn {
-      max-width: 112px !important;
-      overflow: hidden !important;
-      text-overflow: ellipsis !important;
-      display: inline-block !important;
-      line-height: 26px !important;
+    .ais-btn-ghost {
+      border-color: transparent !important;
+      background: transparent !important;
+      color: var(--ais-muted) !important;
       padding: 0 8px !important;
     }
 
-    .ais-token-pill {
+    .ais-btn-ghost:hover:not(:disabled) {
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+      color: var(--ais-text) !important;
+    }
+
+    .ais-btn-ghost[data-active="1"] {
+      background: var(--ais-accent-bg) !important;
+      border-color: var(--ais-accent) !important;
+      color: #dbe6ff !important;
+    }
+
+    .ais-btn-save {
+      border-color: transparent !important;
+      background: transparent !important;
+      color: var(--ais-muted) !important;
+      padding: 0 9px !important;
+    }
+
+    .ais-btn-save:disabled {
+      opacity: 0.6 !important;
+    }
+
+    .ais-btn-save[data-unsaved="1"] {
+      background: var(--ais-accent-bg) !important;
+      border-color: var(--ais-accent) !important;
+      color: #dbe6ff !important;
+      opacity: 1 !important;
+    }
+
+    .ais-btn-save[data-unsaved="1"]:hover:not(:disabled) {
+      background: rgba(130, 170, 255, 0.22) !important;
+    }
+
+    .ais-btn-model {
+      max-width: 185px !important;
+      padding: 0 9px !important;
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+    }
+
+    .ais-btn-model .ais-model-name {
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+      min-width: 0 !important;
+    }
+
+    .ais-caret {
+      font-size: 10px !important;
+      color: var(--ais-muted) !important;
+      line-height: 1 !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-token-readout {
       display: inline-flex !important;
       align-items: center !important;
       height: 28px !important;
-      padding: 0 8px !important;
-      border-radius: 6px !important;
-      border: 1px solid var(--ais-border) !important;
-      background: var(--ais-surface) !important;
+      padding: 0 4px !important;
+      border: 0 !important;
+      background: transparent !important;
       color: var(--ais-muted) !important;
-      font: 500 11px/1 ui-monospace, SFMono-Regular, monospace !important;
+      font: 500 11.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace !important;
+      font-variant-numeric: tabular-nums !important;
       white-space: nowrap !important;
       flex-shrink: 0 !important;
+      cursor: default !important;
+    }
+
+    .ais-btn-acct {
+      max-width: 170px !important;
+      padding: 0 8px 0 6px !important;
+      gap: 6px !important;
+      background: var(--ais-surface) !important;
+      border-color: var(--ais-border) !important;
+    }
+
+    .ais-acct-avatar {
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      width: 18px !important;
+      height: 18px !important;
+      border-radius: 50% !important;
+      background: var(--ais-accent-bg) !important;
+      color: var(--ais-accent) !important;
+      font: 600 10px/1 Inter, system-ui, sans-serif !important;
+      text-transform: uppercase !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-acct-trigger-name {
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+      min-width: 0 !important;
     }
 
     .ais-popover {
       position: fixed !important;
       top: 48px !important;
       z-index: 2147483001 !important;
-      width: 340px !important;
+      width: 348px !important;
       max-width: calc(100vw - 24px) !important;
       max-height: calc(100dvh - 64px) !important;
       overflow-y: auto !important;
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border-strong) !important;
       border-radius: 10px !important;
-      padding: 12px !important;
+      padding: 14px !important;
       color: var(--ais-text) !important;
       font: 12px/1.4 Inter, system-ui, sans-serif !important;
       direction: ltr !important;
       display: none !important;
       flex-direction: column !important;
-      gap: 10px !important;
+      gap: 11px !important;
       box-sizing: border-box !important;
     }
 
@@ -1074,11 +1454,13 @@
     }
 
     #ais-settings-popover {
-      left: 12px !important;
+      left: var(--ais-settings-left, 12px) !important;
+      width: 356px !important;
     }
 
-    #ais-label-editor {
+    #ais-account-popover {
       right: 12px !important;
+      width: 320px !important;
     }
 
     .ais-pop-title {
@@ -1088,19 +1470,27 @@
       display: flex !important;
       align-items: center !important;
       justify-content: space-between !important;
+      gap: 8px !important;
     }
 
     .ais-field {
       display: flex !important;
       flex-direction: column !important;
-      gap: 5px !important;
+      gap: 6px !important;
     }
 
     .ais-field-row {
       display: flex !important;
       align-items: center !important;
       justify-content: space-between !important;
-      gap: 8px !important;
+      gap: 10px !important;
+    }
+
+    .ais-field-stack {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 2px !important;
+      min-width: 0 !important;
     }
 
     .ais-label {
@@ -1111,6 +1501,18 @@
       letter-spacing: 0.04em !important;
     }
 
+    .ais-row-title {
+      font-size: 12.5px !important;
+      font-weight: 500 !important;
+      color: var(--ais-text) !important;
+    }
+
+    .ais-muted-note {
+      font-size: 11px !important;
+      color: var(--ais-muted) !important;
+      line-height: 1.35 !important;
+    }
+
     .ais-textarea {
       width: 100% !important;
       min-height: 92px !important;
@@ -1119,28 +1521,174 @@
       background: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       border: 1px solid var(--ais-border) !important;
-      border-radius: 6px !important;
-      padding: 8px !important;
+      border-radius: 7px !important;
+      padding: 8px 10px !important;
       font: 12px/1.45 Inter, system-ui, sans-serif !important;
       box-sizing: border-box !important;
     }
 
-    .ais-input, .ais-select {
+    .ais-textarea:focus,
+    .ais-input:focus,
+    .ais-select:focus {
+      outline: none !important;
+      border-color: var(--ais-accent) !important;
+    }
+
+    .ais-input,
+    .ais-select {
       width: 100% !important;
       height: 30px !important;
       background: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       border: 1px solid var(--ais-border) !important;
-      border-radius: 6px !important;
+      border-radius: 7px !important;
       padding: 0 8px !important;
       font: 12px/1.2 Inter, system-ui, sans-serif !important;
       box-sizing: border-box !important;
     }
 
+    .ais-select-compact {
+      width: 148px !important;
+      flex-shrink: 0 !important;
+      cursor: pointer !important;
+    }
+
+    .ais-select:disabled {
+      opacity: 0.5 !important;
+      cursor: not-allowed !important;
+    }
+
     .ais-divider {
       height: 1px !important;
       background: var(--ais-border) !important;
-      margin: 2px 0 !important;
+      margin: 1px 0 !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-switch {
+      appearance: none !important;
+      position: relative !important;
+      width: 34px !important;
+      height: 20px !important;
+      border-radius: 999px !important;
+      border: 1px solid var(--ais-border-strong) !important;
+      background: var(--ais-bg) !important;
+      padding: 0 !important;
+      cursor: pointer !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-switch .ais-switch-thumb {
+      position: absolute !important;
+      top: 2px !important;
+      left: 2px !important;
+      width: 14px !important;
+      height: 14px !important;
+      border-radius: 50% !important;
+      background: var(--ais-muted) !important;
+    }
+
+    .ais-switch[aria-checked="true"] {
+      background: var(--ais-accent-bg) !important;
+      border-color: var(--ais-accent) !important;
+    }
+
+    .ais-switch[aria-checked="true"] .ais-switch-thumb {
+      left: 16px !important;
+      background: var(--ais-accent) !important;
+    }
+
+    .ais-switch:disabled {
+      opacity: 0.45 !important;
+      cursor: not-allowed !important;
+    }
+
+    .ais-acct-list {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 4px !important;
+      max-height: 240px !important;
+      overflow-y: auto !important;
+    }
+
+    .ais-acct-item {
+      appearance: none !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 8px !important;
+      width: 100% !important;
+      padding: 7px 8px !important;
+      border-radius: 8px !important;
+      border: 1px solid transparent !important;
+      background: transparent !important;
+      color: var(--ais-text) !important;
+      text-align: left !important;
+      cursor: pointer !important;
+      box-sizing: border-box !important;
+    }
+
+    .ais-acct-item:hover {
+      background: var(--ais-hover) !important;
+    }
+
+    .ais-acct-item[data-active="1"] {
+      background: var(--ais-accent-bg) !important;
+      border-color: rgba(130, 170, 255, 0.35) !important;
+    }
+
+    .ais-acct-item-left {
+      display: flex !important;
+      align-items: center !important;
+      gap: 8px !important;
+      min-width: 0 !important;
+      flex: 1 1 auto !important;
+    }
+
+    .ais-acct-item-meta {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 1px !important;
+      min-width: 0 !important;
+    }
+
+    .ais-acct-item-name {
+      font-size: 12.5px !important;
+      font-weight: 500 !important;
+      color: var(--ais-text) !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+    }
+
+    .ais-acct-item-sub {
+      font-size: 11px !important;
+      color: var(--ais-muted) !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+    }
+
+    .ais-acct-slot-badge {
+      font: 500 10.5px/1 ui-monospace, SFMono-Regular, monospace !important;
+      color: var(--ais-muted) !important;
+      flex-shrink: 0 !important;
+    }
+
+    .ais-acct-manage-row {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 5px !important;
+      padding: 8px !important;
+      border-radius: 8px !important;
+      border: 1px solid var(--ais-border) !important;
+      background: var(--ais-surface-2) !important;
+    }
+
+    .ais-acct-manage-controls {
+      display: flex !important;
+      align-items: center !important;
+      gap: 6px !important;
     }
 
     .ais-btn-danger {
@@ -1148,14 +1696,58 @@
       color: var(--ais-danger) !important;
     }
 
-    .ais-btn-danger[data-armed="1"] {
-      background: rgba(247, 118, 142, 0.16) !important;
+    .ais-btn-danger:hover:not(:disabled) {
+      background: var(--ais-danger-bg) !important;
       border-color: var(--ais-danger) !important;
     }
 
-    .ais-muted-note {
-      font-size: 11px !important;
-      color: var(--ais-muted) !important;
+    .ais-btn-danger[data-armed="1"] {
+      background: var(--ais-danger-bg) !important;
+      border-color: var(--ais-danger) !important;
+    }
+
+    .ais-btn-block {
+      width: 100% !important;
+      justify-content: flex-start !important;
+      height: 30px !important;
+    }
+
+    .ais-btn-compact {
+      height: 24px !important;
+      padding: 0 8px !important;
+      font-size: 11.5px !important;
+    }
+
+    .ais-confirm-box {
+      display: none !important;
+      flex-direction: column !important;
+      gap: 8px !important;
+      padding: 8px 10px !important;
+      border-radius: 7px !important;
+      border: 1px solid rgba(247, 118, 142, 0.35) !important;
+      background: rgba(247, 118, 142, 0.06) !important;
+    }
+
+    .ais-confirm-box[data-open="1"] {
+      display: flex !important;
+    }
+
+    .ais-confirm-actions {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: flex-end !important;
+      gap: 6px !important;
+    }
+
+    .ais-sys-actions {
+      display: flex !important;
+      align-items: center !important;
+      gap: 6px !important;
+      flex-wrap: wrap !important;
+    }
+
+    .ais-sys-actions .ais-btn-push {
+      margin-left: auto !important;
     }
   `;
 
@@ -1217,7 +1809,7 @@
   const IGNORED_CLASSES = [
     'material-icons', 'material-symbols-outlined', 'material-symbols-rounded', 'material-symbols-sharp',
     'google-symbols', 'google-material-icons', 'mat-icon', 'katex', 'MathJax', 'math-block', 'math-inline',
-    'cdk-visually-hidden', 'sr-only', 'ql-clipboard', UI_IGNORE_CLASS
+    'cdk-visually-hidden', 'sr-only', 'ql-clipboard', 'shr-bb-shr-cb', UI_IGNORE_CLASS
   ];
   const IGNORED_SELECTOR = [...[...IGNORED_TAGS].map((t) => t.toLowerCase()), ...IGNORED_CLASSES.map((c) => `.${c}`)].join(', ');
   const ICON_ONLY_SELECTOR = 'mat-icon, svg, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp';
@@ -1259,6 +1851,8 @@
   let settleTimer = null;
   let fontFallbackCss = null;
   let fontLoadedFace = null;
+  let fontLoadStarted = false;
+  let fontLastFailTs = 0;
 
   function setTextIfChanged(node, text) {
     if (node && node.textContent !== text) node.textContent = text;
@@ -1282,10 +1876,19 @@
     return Boolean(elNode && elNode.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`));
   }
 
-  function dispatchEscape() {
-    const target = document.activeElement && document.activeElement !== document.documentElement
-      ? document.activeElement
-      : document.body;
+  function isAnyProbeBusy() {
+    return Boolean(
+      state.sysSyncRunning ||
+      state.moreProbeRunning ||
+      state.moreMenuBusy ||
+      state.thinkingSyncRunning
+    );
+  }
+
+  function dispatchSyntheticEscape(targetEl) {
+    const target = targetEl && targetEl.isConnected
+      ? targetEl
+      : (document.activeElement && document.activeElement !== document.documentElement ? document.activeElement : document.body);
     try {
       target.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'Escape',
@@ -1360,15 +1963,6 @@
   }
 
   async function loadVazirmatnFont() {
-    if (fontLoadedFace || fontFallbackCss) {
-      if (state.active) {
-        if (fontLoadedFace && document.fonts && !document.fonts.has(fontLoadedFace)) {
-          try { document.fonts.add(fontLoadedFace); } catch {}
-        }
-        if (fontFallbackCss) upsertStyle(document, STYLE_IDS.FONT, fontFallbackCss);
-      }
-      return;
-    }
     for (const url of VAZIR_FONT_URLS) {
       try {
         const buffer = await fetchArrayBuffer(url);
@@ -1381,7 +1975,7 @@
           });
           fontLoadedFace = await face.load();
           if (state.active) document.fonts.add(fontLoadedFace);
-          return;
+          return true;
         } catch {
           const bytes = new Uint8Array(buffer);
           let binary = '';
@@ -1399,10 +1993,32 @@
             }
           `;
           if (state.active) upsertStyle(document, STYLE_IDS.FONT, fontFallbackCss);
-          return;
+          return true;
         }
       } catch {}
     }
+    return false;
+  }
+
+  // Lazy-loads Vazirmatn only when Arabic/Persian script actually appears on the page.
+  function ensureVazirmatnFontLoaded() {
+    if (!state.active) return;
+    if (fontLoadedFace || fontFallbackCss) {
+      if (fontLoadedFace && document.fonts && !document.fonts.has(fontLoadedFace)) {
+        try { document.fonts.add(fontLoadedFace); } catch {}
+      }
+      if (fontFallbackCss) upsertStyle(document, STYLE_IDS.FONT, fontFallbackCss);
+      return;
+    }
+    if (fontLoadStarted) return;
+    if (fontLastFailTs && performance.now() - fontLastFailTs < 60000) return;
+
+    fontLoadStarted = true;
+    loadVazirmatnFont().then((ok) => {
+      if (!ok) fontLastFailTs = performance.now();
+    }).finally(() => {
+      fontLoadStarted = false;
+    });
   }
 
   const isPreWhitespace = (elNode) => elNode.nodeType === 1 && getComputedStyle(elNode).whiteSpace.startsWith('pre');
@@ -1449,6 +2065,7 @@
       trackedFontEls.delete(elNode);
       return;
     }
+    ensureVazirmatnFontLoaded();
     trackedFontEls.add(elNode);
     if (elNode.isContentEditable && elNode.getAttribute('data-bidi-fa') !== '1') elNode.setAttribute('data-bidi-fa', '1');
     if (hasOverride) return;
@@ -2031,7 +2648,7 @@
         if (!txt) return NodeFilter.FILTER_REJECT;
         const p = node.parentElement;
         if (p && p.closest(ICON_ONLY_SELECTOR)) return NodeFilter.FILTER_REJECT;
-        if (/^(?:arrow_drop_down|keyboard_arrow_down|expand_more|unfold_more|chevron_right|▾|▼)$/i.test(txt)) {
+        if (/^(?:arrow_drop_down|keyboard_arrow_down|expand_more|unfold_more|chevron_right)$/i.test(txt)) {
           return NodeFilter.FILTER_REJECT;
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -2047,6 +2664,15 @@
     const hasHumanTitle = chunks.some((c) => !isSlug(c) && !/^(?:new|preview|experimental|beta)$/i.test(c));
     const filtered = hasHumanTitle ? chunks.filter((c) => !isSlug(c)) : chunks;
     return (filtered.length ? filtered[0] : chunks[0]).replace(/\s+/g, ' ').trim();
+  }
+
+  function extractModelId(btn) {
+    if (!btn) return '';
+    const slugEl = btn.querySelector('[data-test-id="model-name"]');
+    const slug = slugEl?.textContent?.trim().toLowerCase();
+    if (slug) return slug;
+    const display = extractModelDisplayName(btn).toLowerCase();
+    return display ? display.replace(/[^a-z0-9._-]+/g, '-').replace(/^-|-$/g, '') : '';
   }
 
   function isElementUsable(elNode) {
@@ -2246,8 +2872,7 @@
           if (curr.querySelector('ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper, ms-autoscroll-container, ms-library')) break;
           const rect = curr.getBoundingClientRect();
           if (rect.height > 120) break;
-          const btns = curr.querySelectorAll('button');
-          if (btns.length >= 2) {
+          if (curr.querySelectorAll('button').length >= 2) {
             best = curr;
             break;
           }
@@ -2289,17 +2914,11 @@
       while (target.parentElement && target.parentElement !== scope && !isProtectedNode(target.parentElement)) {
         target = target.parentElement;
       }
-      if (!isProtectedNode(target)) {
-        target.setAttribute(ZERO_STATE_ATTR, '1');
-      }
+      if (!isProtectedNode(target)) target.setAttribute(ZERO_STATE_ATTR, '1');
     };
 
-    const tagCandidates = scope.querySelectorAll(
-      '[class*="zero-state" i], [class*="showcase" i], [class*="suggestion" i], [class*="hero" i], [class*="starter" i], ms-app-card'
-    );
-    for (const node of tagCandidates) {
-      if (isExcludedNativeShellCandidate(node)) continue;
-      markSafeContainer(node);
+    for (const node of scope.querySelectorAll('[class*="zero-state" i], [class*="showcase" i], [class*="suggestion" i], [class*="hero" i], [class*="starter" i], ms-app-card')) {
+      if (!isExcludedNativeShellCandidate(node)) markSafeContainer(node);
     }
 
     for (const node of scope.querySelectorAll('h1, h2, h3, p, span, a, div')) {
@@ -2307,19 +2926,18 @@
       if (isProtectedNode(node)) continue;
       const txt = (node.textContent || '').trim();
       if (!txt || txt.length > 160) continue;
-      if (
-        /^(?:Build with Gemini|Review my code before I ship it|Interactive Data Dashboard|E-commerce Landing Page|Event Landing Page)/i.test(txt)
-      ) {
+      if (/^(?:Build with Gemini|Review my code before I ship it|Interactive Data Dashboard|E-commerce Landing Page|Event Landing Page)/i.test(txt)) {
         markSafeContainer(node);
       }
     }
   }
 
+  // Includes the bottom-right corner (down to innerHeight + 2) so the stray corner chevron is caught.
   function detectAndHideStrayRightArrow() {
     if (!state.active || isLibraryRoute()) return;
     const minRight = window.innerWidth - 96;
-    const maxBottom = window.innerHeight - 16;
-    const ARROW_TEXT_RE = /^(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_downward|arrow_upward|stat_minus_1|south|north|chevron_right|chevron_left|⌄|▾|▼|∨|˅|›|‹)$/i;
+    const maxBottom = window.innerHeight + 2;
+    const ARROW_TEXT_RE = /^(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_downward|arrow_upward|stat_minus_1|south|north|chevron_right|chevron_left|\u2304|\u25be|\u25bc|\u2228|\u02c5|\u203a|\u2039)$/i;
     const SCROLL_HINT_RE = /\b(scroll|bottom|jump|arrow|chevron|down|collapse|expand)\b/i;
 
     const candidates = document.querySelectorAll(
@@ -2327,13 +2945,13 @@
     );
     for (const node of candidates) {
       if (node.hasAttribute(STRAY_ARROW_ATTR) || isExcludedNativeShellCandidate(node)) continue;
-      if (node.closest(`footer, ms-chat-turn, ms-prompt-box, ms-prompt-box-tools, ms-horizontal-scroll, button[id^="scrollbar-item-"], [${NATIVE_NAV_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${ZERO_STATE_ATTR}="1"], [${STRAY_ARROW_ATTR}="1"]`)) {
+      if (node.closest(`footer, ms-chat-turn, ms-prompt-box, ms-prompt-box-tools, ms-horizontal-scroll, button[id^="scrollbar-item-"], [${NATIVE_NAV_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${ZERO_STATE_ATTR}="1"], [${STRAY_ARROW_ATTR}="1"], .shr-bb-shr-cb`)) {
         continue;
       }
 
       const rect = node.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0 || rect.width > 60 || rect.height > 60) continue;
-      if (rect.right < minRight || rect.top <= 48 || rect.bottom >= maxBottom) continue;
+      if (rect.width <= 0 || rect.height <= 0 || rect.width > 64 || rect.height > 64) continue;
+      if (rect.right < minRight || rect.top <= 48 || rect.bottom > maxBottom) continue;
 
       const isActionableTag = node.matches('button, [role="button"]');
       const parentBtn = isActionableTag ? node : node.closest('button, [role="button"]');
@@ -2366,6 +2984,38 @@
 
       if (isArrowText || hasScrollHint || (isSymbolFont && rawTxt !== '') || (hasSvg && nonIconTxt === '') || (inScrollbar && rawTxt === '')) {
         target.setAttribute(STRAY_ARROW_ATTR, '1');
+      }
+    }
+  }
+
+  // Restyles the daily quota/rate-limit card so the reset timer stays legible without rainbow promo borders.
+  function detectAndStyleRateLimitCards() {
+    if (!state.active || isLibraryRoute()) return;
+    const scope = document.querySelector('ms-chat-session, .chat-container');
+    if (!scope) return;
+
+    for (const node of scope.querySelectorAll('h1, h2, h3, h4, p, div, span')) {
+      if (node.closest(`ms-chat-turn, ms-prompt-box, #${UI_IDS.TOPBAR}, .ais-popover, [${RATE_LIMIT_ATTR}="1"]`)) continue;
+      if (node.children.length > 3) continue;
+      const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 180) continue;
+      if (!/(?:Upgrade to go further with Gemini|reached your daily limit for this model)/i.test(txt)) continue;
+
+      let card = node.parentElement;
+      while (card && card !== scope && card !== document.body) {
+        if (card.matches('.chat-session-content, ms-autoscroll-container, ms-chat-session, .chat-view-container')) break;
+        const cTxt = (card.textContent || '').replace(/\s+/g, ' ').trim();
+        const hasCta = [...card.querySelectorAll('a, button')].some((b) => /\bcontinue to upgrade\b|\bupgrade\b/i.test(getLabel(b)));
+        if (hasCta && cTxt.length < 480) {
+          card.setAttribute(RATE_LIMIT_ATTR, '1');
+          for (const cta of card.querySelectorAll('a, button')) {
+            if (/\bcontinue to upgrade\b|\bupgrade\b/i.test(getLabel(cta))) {
+              cta.setAttribute(RATE_LIMIT_CTA_ATTR, '1');
+            }
+          }
+          break;
+        }
+        card = card.parentElement;
       }
     }
   }
@@ -2442,7 +3092,7 @@
     }
     const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
     if (backdrop && ta?.closest('.cdk-overlay-pane')) backdrop.click();
-    else dispatchEscape();
+    else dispatchSyntheticEscape();
   }
 
   function restoreFocusIfLost(prevFocus) {
@@ -2543,7 +3193,7 @@
   }
 
   async function readSystemPromptFromNativeSilently() {
-    if (!state.active || isLibraryRoute() || state.sysSyncRunning || isNewChatRoute()) return;
+    if (!state.active || isLibraryRoute() || isAnyProbeBusy() || isNewChatRoute()) return;
     if (state.sysDraftHref === location.href && state.sessionSystemPrompt !== null) return;
 
     const existingTa = findNativeSystemInstructionsTextarea();
@@ -2711,9 +3361,155 @@
 
     refs.thinkingSelect =
       document.querySelector(
-        'ms-thinking-level-setting mat-select, ms-thinking-level-setting [role="combobox"], ms-thinking-level-setting button, ' +
-        'ms-thinking-budget-setting mat-select, ms-thinking-budget-setting [role="combobox"], ms-thinking-budget-setting button'
+        'ms-thinking-level-setting mat-select, ms-thinking-level-setting [role="combobox"], ' +
+        'ms-thinking-budget-setting mat-select, ms-thinking-budget-setting [role="combobox"]'
       ) || null;
+
+    refs.thinkingBudgetEl = document.querySelector('ms-thinking-budget-setting') || null;
+  }
+
+  function getOptionText(opt) {
+    if (!opt) return '';
+    const primary = opt.querySelector('.mdc-list-item__primary-text');
+    return ((primary ? getNonIconText(primary) : getNonIconText(opt)) || opt.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function closeMatSelectOverlay() {
+    const container = document.querySelector('.cdk-overlay-container');
+    if (!container) return;
+    if (!container.querySelector('.mat-mdc-select-panel, [role="listbox"]')) return;
+    const backdrop = container.querySelector('.cdk-overlay-backdrop');
+    if (backdrop) backdrop.click();
+    else dispatchSyntheticEscape();
+  }
+
+  // Silently reads available thinking-level options from AI Studio's mat-select to populate our inline <select>.
+  async function probeThinkingOptionsSilently() {
+    if (!state.active || isLibraryRoute() || isAnyProbeBusy()) return false;
+    findToolbarOrMenuControls();
+    const sel = state.nativeRefs.thinkingSelect;
+    const modelId = extractModelId(state.nativeRefs.modelBtn);
+    if (!sel || !isElementUsable(sel)) {
+      state.thinkingMode = state.nativeRefs.thinkingBudgetEl ? 'budget' : 'none';
+      state.thinkingOptions = [];
+      state.thinkingOptionsModelId = modelId;
+      syncThinkingUi();
+      return false;
+    }
+
+    state.thinkingSyncRunning = true;
+    const token = ++state.thinkingSyncToken;
+    const prevFocus = document.activeElement;
+    let opened = false;
+
+    try {
+      document.documentElement?.setAttribute(THINKING_SYNC_ATTR, '1');
+      if (sel.getAttribute('aria-expanded') !== 'true') {
+        sel.click();
+        opened = true;
+      }
+      let optionNodes = [];
+      for (let i = 0; i < 12; i++) {
+        await sleep(30);
+        if (!state.active || token !== state.thinkingSyncToken) return false;
+        optionNodes = [...document.querySelectorAll('.cdk-overlay-container .mat-mdc-select-panel mat-option, .cdk-overlay-container [role="listbox"] [role="option"]')];
+        if (optionNodes.length) break;
+      }
+      if (!state.active || token !== state.thinkingSyncToken) return false;
+
+      const labels = [];
+      for (const opt of optionNodes) {
+        if (opt.classList.contains('mdc-list-item--disabled') || opt.getAttribute('aria-disabled') === 'true') continue;
+        const txt = getOptionText(opt);
+        if (txt && !labels.includes(txt)) labels.push(txt);
+      }
+
+      if (labels.length) {
+        state.thinkingMode = 'select';
+        state.thinkingOptions = labels;
+        state.thinkingOptionsModelId = modelId;
+      } else {
+        state.thinkingMode = state.nativeRefs.thinkingBudgetEl ? 'budget' : 'fallback';
+      }
+      return labels.length > 0;
+    } finally {
+      if (opened) closeMatSelectOverlay();
+      await sleep(35);
+      document.documentElement?.removeAttribute(THINKING_SYNC_ATTR);
+      restoreFocusIfLost(prevFocus);
+      state.thinkingSyncRunning = false;
+      syncThinkingUi();
+    }
+  }
+
+  // Applies a thinking level label to AI Studio's native mat-select. Never guesses if the saved option is absent.
+  async function applyThinkingLevelToNative(targetLabel, { savePref = true, modelIdOverride = '' } = {}) {
+    if (!state.active || isLibraryRoute() || !targetLabel) return false;
+    findToolbarOrMenuControls();
+    const sel = state.nativeRefs.thinkingSelect;
+    const modelId = modelIdOverride || extractModelId(state.nativeRefs.modelBtn);
+
+    if (savePref && modelId) {
+      state.prefs.thinkingByModel[modelId] = targetLabel;
+      state.thinkingNote = '';
+      savePrefsState();
+    }
+
+    if (!sel || !isElementUsable(sel)) return false;
+    const current = getThinkingDisplayText(sel);
+    if (current.toLowerCase() === targetLabel.toLowerCase()) {
+      syncThinkingUi();
+      return true;
+    }
+
+    if (state.thinkingSyncRunning || state.sysSyncRunning || state.moreProbeRunning || state.moreMenuBusy) {
+      return false;
+    }
+
+    state.thinkingSyncRunning = true;
+    const token = ++state.thinkingSyncToken;
+    const prevFocus = document.activeElement;
+    let clicked = false;
+
+    try {
+      document.documentElement?.setAttribute(THINKING_SYNC_ATTR, '1');
+      if (sel.getAttribute('aria-expanded') !== 'true') {
+        sel.click();
+      }
+      let optionNodes = [];
+      for (let i = 0; i < 12; i++) {
+        await sleep(30);
+        if (!state.active || token !== state.thinkingSyncToken) return false;
+        optionNodes = [...document.querySelectorAll('.cdk-overlay-container .mat-mdc-select-panel mat-option, .cdk-overlay-container [role="listbox"] [role="option"]')];
+        if (optionNodes.length) break;
+      }
+      if (!state.active || token !== state.thinkingSyncToken) return false;
+
+      const wanted = targetLabel.trim().toLowerCase();
+      const match = optionNodes.find((opt) => (
+        !opt.classList.contains('mdc-list-item--disabled') &&
+        opt.getAttribute('aria-disabled') !== 'true' &&
+        getOptionText(opt).toLowerCase() === wanted
+      ));
+
+      if (match) {
+        match.click();
+        clicked = true;
+        await sleep(50);
+        if (state.active && modelId) state.thinkingNote = '';
+      } else if (!savePref) {
+        state.thinkingNote = `Saved "${targetLabel}" unavailable; using default.`;
+      }
+      return clicked;
+    } finally {
+      if (!clicked) closeMatSelectOverlay();
+      await sleep(35);
+      document.documentElement?.removeAttribute(THINKING_SYNC_ATTR);
+      restoreFocusIfLost(prevFocus);
+      state.thinkingSyncRunning = false;
+      syncThinkingUi();
+      syncTopbarAndPopover();
+    }
   }
 
   function hasOpenCdkOverlay() {
@@ -2739,6 +3535,13 @@
     return false;
   }
 
+  function hasOpenNativeAccountOverlay() {
+    const panel = document.querySelector('.cdk-overlay-container .ms-account-switcher-panel');
+    if (!panel) return false;
+    const rect = panel.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
   function getOpenInlineModelPanels() {
     return [...document.querySelectorAll(
       'ms-right-side-panel ms-model-selector ms-sliding-right-panel, ' +
@@ -2756,24 +3559,60 @@
     return getOpenInlineModelPanels().length > 0;
   }
 
-  function updateModelAnchorVar() {
-    if (!ui.modelBtn || !document.documentElement) return;
-    const rect = ui.modelBtn.getBoundingClientRect();
-    const leftPx = rect.width > 0
-      ? Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, window.innerWidth - 392))
-      : 12;
-    document.documentElement.style.setProperty('--ais-model-left', `${leftPx}px`);
+  function updateAnchorVars() {
+    const html = document.documentElement;
+    if (!html) return;
+    if (ui.modelBtn) {
+      const rect = ui.modelBtn.getBoundingClientRect();
+      if (rect.width > 0) {
+        const leftPx = Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, window.innerWidth - 392));
+        html.style.setProperty('--ais-model-left', `${leftPx}px`);
+      }
+    }
+    if (ui.settingsBtn) {
+      const rect = ui.settingsBtn.getBoundingClientRect();
+      if (rect.width > 0) {
+        const leftPx = Math.min(Math.max(12, Math.round(rect.left - 80)), Math.max(12, window.innerWidth - 368));
+        html.style.setProperty('--ais-settings-left', `${leftPx}px`);
+      }
+    }
+    if (ui.thinkingRow) {
+      const r = ui.thinkingRow.getBoundingClientRect();
+      if (r.width > 0) {
+        const rightCandidate = Math.round(r.right + 16);
+        const fitsRight = rightCandidate + 280 <= window.innerWidth - 12;
+        const leftPx = fitsRight
+          ? rightCandidate
+          : Math.min(Math.max(12, Math.round(r.left)), Math.max(12, window.innerWidth - 292));
+        const topPx = fitsRight
+          ? Math.min(Math.max(48, Math.round(r.top - 10)), Math.max(48, window.innerHeight - 240))
+          : Math.min(Math.max(48, Math.round(r.bottom + 8)), Math.max(48, window.innerHeight - 220));
+        html.style.setProperty('--ais-thinking-left', `${leftPx}px`);
+        html.style.setProperty('--ais-thinking-top', `${topPx}px`);
+      }
+    }
+  }
+
+  function restoreNativeNavInert() {
+    if (state.nativeNavInertEl?.isConnected && state.nativeNavHadInert) {
+      state.nativeNavInertEl.setAttribute('inert', '');
+    }
+    state.nativeNavInertEl = null;
+    state.nativeNavHadInert = false;
   }
 
   function clearRevealMode() {
     clearTimeout(state.revealTimer);
     state.revealTimer = null;
+    const prev = document.documentElement?.getAttribute(REVEAL_ATTR);
     state.modelRevealOpenedAt = 0;
+    state.accountRevealOpenedAt = 0;
     document.documentElement?.removeAttribute(REVEAL_ATTR);
+    if (prev === 'account') restoreNativeNavInert();
   }
 
   function closeOpenModelPicker() {
-    clearRevealMode();
+    if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model') clearRevealMode();
     for (const slidingPanel of getOpenInlineModelPanels()) {
       const backBtn =
         slidingPanel.querySelector('button.back-button, button[aria-label*="back" i], button[aria-label*="close" i]') ||
@@ -2786,7 +3625,20 @@
     if (hasOpenModelOverlay()) {
       const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
-      else dispatchEscape();
+      else dispatchSyntheticEscape();
+    }
+  }
+
+  function closeOpenNativeAccountMenu() {
+    if (hasOpenNativeAccountOverlay()) {
+      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+      if (backdrop) backdrop.click();
+      else dispatchSyntheticEscape();
+    }
+    if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'account') {
+      clearRevealMode();
+    } else {
+      restoreNativeNavInert();
     }
   }
 
@@ -2799,31 +3651,130 @@
     if (!hasMenuOrDialog) return;
     const backdrop = container.querySelector('.cdk-overlay-backdrop');
     if (backdrop) backdrop.click();
-    else dispatchEscape();
+    else dispatchSyntheticEscape();
   }
 
-  function openNativeControlWithRevealFallback(ctrl, revealType) {
+  function openModelPicker() {
+    ensureRunSettingsMounted();
+    findToolbarOrMenuControls();
+    const ctrl = state.nativeRefs.modelBtn;
     if (!ctrl || !isElementUsable(ctrl)) return;
-    if (revealType === 'model') {
-      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
-        closeOpenModelPicker();
-        syncTopbarAndPopover();
-        return;
-      }
-      updateModelAnchorVar();
+    if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
+      closeOpenModelPicker();
+      syncTopbarAndPopover();
+      return;
     }
+    closeOpenNativeAccountMenu();
+    updateAnchorVars();
     clearRevealMode();
     ctrl.click();
     state.revealTimer = setTimeout(() => {
       state.revealTimer = null;
       if (!state.active) return;
-      const shouldReveal = revealType === 'model' ? !hasOpenModelOverlay() : !hasOpenCdkOverlay();
-      if (shouldReveal) {
-        if (revealType === 'model') state.modelRevealOpenedAt = performance.now();
-        document.documentElement?.setAttribute(REVEAL_ATTR, revealType);
+      if (!hasOpenModelOverlay()) {
+        state.modelRevealOpenedAt = performance.now();
+        document.documentElement?.setAttribute(REVEAL_ATTR, 'model');
       }
       syncTopbarAndPopover();
     }, 120);
+  }
+
+  function openAnchoredThinkingFallback() {
+    ensureRunSettingsMounted();
+    findToolbarOrMenuControls();
+    if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'thinking') {
+      clearRevealMode();
+      syncThinkingUi();
+      return;
+    }
+    updateAnchorVars();
+    document.documentElement?.setAttribute(REVEAL_ATTR, 'thinking');
+    syncThinkingUi();
+  }
+
+  function findNativeAccountSwitcherButton() {
+    const navbar = detectNativeLeftNavbar();
+    const scope = navbar || document;
+    return scope.querySelector('ms-account-switcher button.account-switcher-button, #account-switcher-button button, ms-account-switcher button');
+  }
+
+  // Temporarily lifts `inert` on the collapsed native navbar to reveal Google's native account switcher popup.
+  function openNativeAccountMenu() {
+    toggleAccountPopover(false);
+    toggleSettingsPopover(false);
+    closeOpenModelPicker();
+
+    const btn = findNativeAccountSwitcherButton();
+    if (!btn) return;
+    const inertHolder = btn.closest('[inert]');
+    if (inertHolder) {
+      state.nativeNavInertEl = inertHolder;
+      state.nativeNavHadInert = true;
+      inertHolder.removeAttribute('inert');
+    }
+    state.accountRevealOpenedAt = performance.now();
+    document.documentElement?.setAttribute(REVEAL_ATTR, 'account');
+    requestAnimationFrame(() => {
+      if (!state.active) return;
+      btn.click();
+      setTimeout(() => {
+        if (!state.active) return;
+        if (!hasOpenNativeAccountOverlay()) {
+          clearRevealMode();
+        }
+      }, 450);
+    });
+  }
+
+  async function triggerSignOutAll() {
+    if (state.signingOut) return;
+    state.signingOut = true;
+    clearTimeout(state.signOutTimer);
+    state.signOutTimer = setTimeout(() => {
+      state.signingOut = false;
+    }, 4500);
+
+    // Clear saved account rows so reassigned /u/N/ indices are never mislabeled after re-login.
+    // Preferences (system prompt, thinking levels, tool defaults, keepChat) stay intact.
+    state.accounts = {};
+    saveAccountsState();
+    state.accountManageMode = false;
+    state.signOutConfirmArmed = false;
+    toggleAccountPopover(false);
+
+    const logoutFallbackUrl = `https://accounts.google.com/Logout?continue=${encodeURIComponent('https://aistudio.google.com/')}`;
+    const btn = findNativeAccountSwitcherButton();
+    if (!btn) {
+      location.assign(logoutFallbackUrl);
+      return;
+    }
+
+    const inertHolder = btn.closest('[inert]');
+    if (inertHolder) {
+      state.nativeNavInertEl = inertHolder;
+      state.nativeNavHadInert = true;
+      inertHolder.removeAttribute('inert');
+    }
+    document.documentElement?.setAttribute(ACCT_SYNC_ATTR, '1');
+    try {
+      btn.click();
+      let signOutEl = null;
+      for (let i = 0; i < 16; i++) {
+        await sleep(35);
+        const panel = document.querySelector('.cdk-overlay-container .ms-account-switcher-panel, .cdk-overlay-container');
+        if (!panel) continue;
+        signOutEl = [...panel.querySelectorAll('a, button')].find((node) => /\bsign\s*out\b|\blog\s*out\b/i.test(getLabel(node)));
+        if (signOutEl) break;
+      }
+      if (signOutEl) {
+        signOutEl.click();
+        return;
+      }
+    } catch {} finally {
+      document.documentElement?.removeAttribute(ACCT_SYNC_ATTR);
+      restoreNativeNavInert();
+    }
+    location.assign(logoutFallbackUrl);
   }
 
   function processThinkingBlocks() {
@@ -2976,8 +3927,15 @@
     return `Account ${slot + 1}`;
   }
 
+  function getSlotInitial(slot) {
+    const lbl = getSlotDisplayLabel(slot).trim();
+    const ch = [...lbl].find((c) => /[\p{L}\p{N}]/u.test(c));
+    return ch ? ch.toUpperCase() : String(slot + 1);
+  }
+
   function tryCaptureActiveAccountLabel() {
-    if (!state.active || state.accountCaptureDoneForHref === location.href) return;
+    if (!state.active || state.signingOut || state.accountCaptureDoneForHref === location.href) return;
+    ensureActiveSlotRegistered();
     const slot = getActiveSlot();
     const navbar = detectNativeLeftNavbar();
 
@@ -3026,11 +3984,12 @@
 
     if (captured) {
       state.accountCaptureDoneForHref = location.href;
-      if (state.accounts[String(slot)].captured !== captured) {
-        state.accounts[String(slot)].captured = captured;
-        gmSet(STORAGE_KEYS.ACCOUNTS, state.accounts);
-        renderAccountStrip();
-        renderLabelEditorRows();
+      const key = String(slot);
+      if (!state.accounts[key]) state.accounts[key] = { captured: '', custom: '' };
+      if (state.accounts[key].captured !== captured) {
+        state.accounts[key].captured = captured;
+        saveAccountsState();
+        renderAccountUi();
       }
     }
   }
@@ -3045,59 +4004,95 @@
     location.assign(targetUrl);
   }
 
-  function scheduleNewChatDefaults() {
+  // Applies saved user defaults (tools, per-model thinking level, system prompt) on empty new chats only.
+  function scheduleNewChatDefaults(delay = 220) {
     if (!state.active || !isNewChatRoute()) return;
+    if (document.querySelector('ms-chat-turn')) return;
+
     const sessionKey = `${location.pathname}${location.search}`;
-    if (state.newChatAppliedKey === sessionKey) return;
-
+    const token = state.newChatToken;
     clearTimeout(state.newChatTimer);
-    state.newChatRetries = 0;
 
-    const attemptApply = () => {
+    let retries = 0;
+    const runAttempt = async () => {
       state.newChatTimer = null;
-      if (!state.active || !isNewChatRoute()) return;
-      if (document.querySelector('ms-chat-turn')) {
-        state.newChatAppliedKey = sessionKey;
-        return;
-      }
+      if (!state.active || !isNewChatRoute() || token !== state.newChatToken) return;
+      if (document.querySelector('ms-chat-turn')) return;
 
       ensureRunSettingsMounted();
       findToolbarOrMenuControls();
 
-      const hasSettingsInDom = isRunSettingsMounted();
-      let allDone = true;
+      const hasSettings = isRunSettingsMounted();
+      const refs = state.nativeRefs;
+      const modelId = extractModelId(refs.modelBtn);
+      let waitingForUi = !hasSettings;
 
-      if (state.nativeRefs.groundingBtn) {
-        if (isSwitchChecked(state.nativeRefs.groundingBtn) === false && isElementUsable(state.nativeRefs.groundingBtn)) {
-          state.nativeRefs.groundingBtn.click();
+      // 1. Apply remembered Grounding / URL Context defaults (only if user has set them).
+      if (hasSettings && state.newChatToolsAppliedKey !== sessionKey) {
+        let toolsReady = true;
+        if (state.prefs.groundingDefault !== null) {
+          if (!refs.groundingBtn) {
+            toolsReady = false;
+          } else if (isSwitchChecked(refs.groundingBtn) !== state.prefs.groundingDefault && isElementUsable(refs.groundingBtn)) {
+            refs.groundingBtn.click();
+          }
         }
-      } else {
-        allDone = false;
+        if (state.prefs.urlContextDefault !== null) {
+          if (!refs.urlContextBtn) {
+            toolsReady = false;
+          } else if (isSwitchChecked(refs.urlContextBtn) !== state.prefs.urlContextDefault && isElementUsable(refs.urlContextBtn)) {
+            refs.urlContextBtn.click();
+          }
+        }
+        if (toolsReady) state.newChatToolsAppliedKey = sessionKey;
+        else waitingForUi = true;
       }
 
-      if (state.nativeRefs.urlContextBtn) {
-        if (isSwitchChecked(state.nativeRefs.urlContextBtn) === false && isElementUsable(state.nativeRefs.urlContextBtn)) {
-          state.nativeRefs.urlContextBtn.click();
+      // 2. Apply saved default System Prompt once per empty new chat.
+      if (hasSettings && state.newChatSysAppliedKey !== sessionKey) {
+        if (state.defaultSystemPrompt !== '') {
+          if (isAnyProbeBusy()) {
+            waitingForUi = true;
+          } else {
+            state.newChatSysAppliedKey = sessionKey;
+            state.sessionSystemPrompt = state.defaultSystemPrompt;
+            state.sysDraftHref = location.href;
+            await syncSystemPromptToNative(state.defaultSystemPrompt, { onlyIfEmpty: true });
+            if (!state.active || token !== state.newChatToken) return;
+          }
+        } else {
+          state.newChatSysAppliedKey = sessionKey;
         }
-      } else {
-        allDone = false;
       }
 
-      if ((hasSettingsInDom && allDone) || state.newChatRetries >= 26) {
-        state.newChatAppliedKey = sessionKey;
-        if (state.defaultSystemPrompt !== '' && !document.querySelector('ms-chat-turn')) {
-          state.sessionSystemPrompt = state.defaultSystemPrompt;
-          state.sysDraftHref = location.href;
-          syncSystemPromptToNative(state.defaultSystemPrompt, { onlyIfEmpty: true });
+      // 3. Apply saved per-model Thinking Level (also re-runs if user switches model on an empty new chat).
+      if (hasSettings && modelId) {
+        const modelKey = `${sessionKey}|${modelId}`;
+        const savedLevel = state.prefs.thinkingByModel[modelId];
+        if (!state.newChatAppliedModels.has(modelKey)) {
+          if (!savedLevel) {
+            state.newChatAppliedModels.add(modelKey);
+          } else if (!refs.thinkingSelect || isAnyProbeBusy()) {
+            waitingForUi = true;
+          } else {
+            state.newChatAppliedModels.add(modelKey);
+            await applyThinkingLevelToNative(savedLevel, { savePref: false, modelIdOverride: modelId });
+            if (!state.active || token !== state.newChatToken) return;
+          }
         }
-        syncTopbarAndPopover();
-        return;
+      } else if (hasSettings && !modelId) {
+        waitingForUi = true;
       }
-      state.newChatRetries += 1;
-      state.newChatTimer = setTimeout(attemptApply, 250);
+
+      syncTopbarAndPopover();
+
+      if (waitingForUi && retries < 24) {
+        retries += 1;
+        state.newChatTimer = setTimeout(runAttempt, 260);
+      }
     };
 
-    state.newChatTimer = setTimeout(attemptApply, 200);
+    state.newChatTimer = setTimeout(runAttempt, delay);
   }
 
   function inspectSaveElement(elNode) {
@@ -3123,14 +4118,10 @@
     const usable = isElementUsable(elNode);
 
     let status = 'unsaved';
-    if (isRotating || /\bsaving\b/.test(lower)) {
-      status = 'saving';
-    } else if (hasCheck || /\bsaved\b/.test(lower) || !usable) {
-      status = 'saved';
-    }
+    if (isRotating || /\bsaving\b/.test(lower)) status = 'saving';
+    else if (hasCheck || /\bsaved\b/.test(lower) || !usable) status = 'saved';
 
-    const titleText = aria || tooltip || nonIcon || '';
-    return { status, usable, titleText, el: elNode };
+    return { status, usable, titleText: aria || tooltip || nonIcon || '', el: elNode };
   }
 
   function findMenuSaveItem() {
@@ -3162,19 +4153,19 @@
           status: 'saving',
           text: 'Saving...',
           disabled: true,
-          active: false,
+          unsaved: false,
           title: indInfo.titleText || 'Saving to Google Drive...'
         };
       }
       if (indInfo?.status === 'saved' && !refs.saveBtn?.isConnected) {
         if (isEmptyNewChat) {
-          return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Nothing to save yet' };
+          return { status: 'empty', text: 'Save', disabled: true, unsaved: false, title: 'Nothing to save yet' };
         }
         return {
           status: 'saved',
           text: 'Saved',
           disabled: true,
-          active: false,
+          unsaved: false,
           title: indInfo.titleText || 'Saved to Google Drive'
         };
       }
@@ -3191,7 +4182,7 @@
             status: 'saving',
             text: 'Saving...',
             disabled: true,
-            active: false,
+            unsaved: false,
             title: btnInfo.titleText || 'Saving to Google Drive...'
           };
         }
@@ -3200,7 +4191,7 @@
             status: 'unsaved',
             text: 'Save',
             disabled: false,
-            active: true,
+            unsaved: true,
             title: btnInfo.titleText || 'Save prompt (unsaved changes)'
           };
         }
@@ -3209,7 +4200,7 @@
             status: 'empty',
             text: 'Save',
             disabled: true,
-            active: false,
+            unsaved: false,
             title: btnInfo.titleText || 'Nothing to save yet'
           };
         }
@@ -3217,7 +4208,7 @@
           status: 'saved',
           text: 'Saved',
           disabled: true,
-          active: false,
+          unsaved: false,
           title: btnInfo.titleText || 'Saved to Google Drive'
         };
       }
@@ -3230,7 +4221,7 @@
           status: 'saving',
           text: 'Saving...',
           disabled: true,
-          active: false,
+          unsaved: false,
           title: probed.titleText || 'Saving to Google Drive...'
         };
       }
@@ -3239,7 +4230,7 @@
           status: 'unsaved',
           text: 'Save',
           disabled: false,
-          active: true,
+          unsaved: true,
           title: probed.titleText || 'Save prompt (unsaved changes)'
         };
       }
@@ -3249,7 +4240,7 @@
             status: 'empty',
             text: 'Save',
             disabled: true,
-            active: false,
+            unsaved: false,
             title: probed.titleText || 'Nothing to save yet'
           };
         }
@@ -3257,19 +4248,19 @@
           status: 'saved',
           text: 'Saved',
           disabled: true,
-          active: false,
+          unsaved: false,
           title: probed.titleText || 'Saved to Google Drive'
         };
       }
     }
 
     if (isEmptyNewChat) {
-      return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Nothing to save yet' };
+      return { status: 'empty', text: 'Save', disabled: true, unsaved: false, title: 'Nothing to save yet' };
     }
     if (hasTurns || shareEnabled) {
-      return { status: 'saved', text: 'Saved', disabled: true, active: false, title: 'Saved' };
+      return { status: 'saved', text: 'Saved', disabled: true, unsaved: false, title: 'Saved' };
     }
-    return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Save prompt' };
+    return { status: 'empty', text: 'Save', disabled: true, unsaved: false, title: 'Save prompt' };
   }
 
   function scheduleMoreSaveProbe(delay = 700, force = false) {
@@ -3282,8 +4273,8 @@
   }
 
   async function probeSaveStateFromMoreMenuSilently(force = false) {
-    if (!state.active || isLibraryRoute() || state.moreProbeRunning || state.moreMenuBusy || state.sysSyncRunning) return;
-    if (document.documentElement?.hasAttribute(REVEAL_ATTR) || state.settingsOpen || state.labelEditorOpen || hasOpenCdkOverlay()) return;
+    if (!state.active || isLibraryRoute() || isAnyProbeBusy()) return;
+    if (document.documentElement?.hasAttribute(REVEAL_ATTR) || state.settingsOpen || state.accountOpen || hasOpenCdkOverlay()) return;
 
     findToolbarOrMenuControls();
     const refs = state.nativeRefs;
@@ -3441,9 +4432,8 @@
       }
     } finally {
       const hasDialog = Boolean(document.querySelector('.cdk-overlay-container mat-dialog-container, .cdk-overlay-container [role="dialog"]'));
-      if (!hasDialog) {
-        const hasMenu = Boolean(document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]'));
-        if (hasMenu) closeOpenCdkOverlay();
+      if (!hasDialog && document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]')) {
+        closeOpenCdkOverlay();
       }
       await sleep(45);
       document.documentElement?.removeAttribute(MORE_SYNC_ATTR);
@@ -3461,30 +4451,42 @@
 
   const ui = {
     topbar: null,
+    centerZone: null,
     newChatBtn: null,
     libraryBtn: null,
     modelBtn: null,
+    modelNameEl: null,
     settingsBtn: null,
     saveBtn: null,
     shareBtn: null,
-    tokenPill: null,
-    keepChatBtn: null,
-    editLabelsBtn: null,
-    acctStrip: null,
-    acctButtons: [],
+    tokenReadout: null,
+    acctTrigger: null,
+    acctAvatarEl: null,
+    acctTriggerNameEl: null,
     settingsPopover: null,
     sysPromptTa: null,
     sysClearBtn: null,
+    sysLoadDefaultBtn: null,
     sysSaveDefaultBtn: null,
     sysStatusEl: null,
-    thinkingBtn: null,
-    groundingToggleBtn: null,
-    urlContextToggleBtn: null,
+    thinkingRow: null,
+    thinkingSelect: null,
+    thinkingFallbackBtn: null,
+    thinkingNoteEl: null,
+    groundingSwitch: null,
+    urlContextSwitch: null,
     resetDataBtn: null,
-    resetConfirmRow: null,
+    resetConfirmBox: null,
     resetConfirmYesBtn: null,
-    labelEditor: null,
-    labelRowsWrap: null
+    accountPopover: null,
+    acctManageBtn: null,
+    acctListWrap: null,
+    keepChatSwitch: null,
+    addAcctBtn: null,
+    nativeAcctMenuBtn: null,
+    signOutBtn: null,
+    signOutConfirmBox: null,
+    signOutConfirmYesBtn: null
   };
 
   function el(tag, className, text) {
@@ -3497,6 +4499,17 @@
   function makeButton(text, onClick, extraClass = '') {
     const btn = el('button', `ais-btn ${extraClass}`.trim(), text);
     btn.type = 'button';
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function makeToggleSwitch(checked, ariaLabel, onClick) {
+    const btn = el('button', 'ais-switch');
+    btn.type = 'button';
+    btn.setAttribute('role', 'switch');
+    btn.setAttribute('aria-label', ariaLabel);
+    btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+    btn.append(el('span', 'ais-switch-thumb'));
     btn.addEventListener('click', onClick);
     return btn;
   }
@@ -3516,35 +4529,53 @@
   function toggleSettingsPopover(force) {
     state.settingsOpen = typeof force === 'boolean' ? force : !state.settingsOpen;
     if (state.settingsOpen) {
-      state.labelEditorOpen = false;
+      state.accountOpen = false;
+      state.signOutConfirmArmed = false;
       closeOpenModelPicker();
+      closeOpenNativeAccountMenu();
       ensureRunSettingsMounted();
+      updateAnchorVars();
       syncTopbarAndPopover();
       if (!isNewChatRoute() && state.sysDraftHref !== location.href) {
-        readSystemPromptFromNativeSilently();
+        readSystemPromptFromNativeSilently().then(() => {
+          if (state.settingsOpen) probeThinkingOptionsSilently();
+        });
+      } else {
+        probeThinkingOptionsSilently();
       }
+    } else if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'thinking') {
+      clearRevealMode();
     }
     setAttrIfChanged(ui.settingsPopover, 'data-open', state.settingsOpen ? '1' : '0');
     setAttrIfChanged(ui.settingsBtn, 'data-active', state.settingsOpen ? '1' : '0');
-    setAttrIfChanged(ui.labelEditor, 'data-open', '0');
-    setAttrIfChanged(ui.editLabelsBtn, 'data-active', '0');
+    setAttrIfChanged(ui.accountPopover, 'data-open', '0');
+    setAttrIfChanged(ui.acctTrigger, 'data-active', '0');
   }
 
-  function toggleLabelEditor(force) {
-    state.labelEditorOpen = typeof force === 'boolean' ? force : !state.labelEditorOpen;
-    if (state.labelEditorOpen) {
+  function toggleAccountPopover(force) {
+    state.accountOpen = typeof force === 'boolean' ? force : !state.accountOpen;
+    if (state.accountOpen) {
       state.settingsOpen = false;
+      state.resetConfirmArmed = false;
+      state.signOutConfirmArmed = false;
       closeOpenModelPicker();
-      renderLabelEditorRows();
+      closeOpenNativeAccountMenu();
+      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'thinking') clearRevealMode();
+      ensureActiveSlotRegistered();
+      renderAccountUi();
+    } else {
+      state.signOutConfirmArmed = false;
+      setAttrIfChanged(ui.signOutConfirmBox, 'data-open', '0');
+      setAttrIfChanged(ui.signOutBtn, 'data-armed', '0');
     }
-    setAttrIfChanged(ui.labelEditor, 'data-open', state.labelEditorOpen ? '1' : '0');
-    setAttrIfChanged(ui.editLabelsBtn, 'data-active', state.labelEditorOpen ? '1' : '0');
+    setAttrIfChanged(ui.accountPopover, 'data-open', state.accountOpen ? '1' : '0');
+    setAttrIfChanged(ui.acctTrigger, 'data-active', state.accountOpen ? '1' : '0');
     setAttrIfChanged(ui.settingsPopover, 'data-open', '0');
     setAttrIfChanged(ui.settingsBtn, 'data-active', '0');
   }
 
   function resetAllScriptData(skipConfirm = false) {
-    if (!skipConfirm && !window.confirm('Reset all AI Studio userscript data (saved default System Prompt, cached/custom account names, and preferences)?')) {
+    if (!skipConfirm && !window.confirm('Reset all AI Studio userscript data (saved default System Prompt, thinking/tool defaults, and account labels)?')) {
       return;
     }
     try {
@@ -3554,55 +4585,194 @@
         for (const k of Object.values(STORAGE_KEYS)) gmDelete(k);
       }
     } catch {}
-    state.accounts = loadAccountsState();
+    state.accounts = {};
     state.prefs = loadPrefsState();
     state.defaultSystemPrompt = '';
     state.sessionSystemPrompt = '';
     state.sysDraftHref = '';
     state.accountCaptureDoneForHref = '';
+    state.newChatToolsAppliedKey = '';
+    state.newChatSysAppliedKey = '';
+    state.newChatAppliedModels.clear();
+    state.thinkingNote = '';
     state.resetConfirmArmed = false;
-    if (ui.resetConfirmRow) ui.resetConfirmRow.style.display = 'none';
-    if (ui.resetDataBtn) {
-      ui.resetDataBtn.setAttribute('data-armed', '0');
-      ui.resetDataBtn.textContent = 'Reset Script Data';
-    }
-    renderAccountStrip();
-    renderLabelEditorRows();
+    state.signOutConfirmArmed = false;
+    state.accountManageMode = false;
+    setAttrIfChanged(ui.resetConfirmBox, 'data-open', '0');
+    setAttrIfChanged(ui.resetDataBtn, 'data-armed', '0');
+    setAttrIfChanged(ui.signOutConfirmBox, 'data-open', '0');
+    setAttrIfChanged(ui.signOutBtn, 'data-armed', '0');
+    ensureActiveSlotRegistered();
+    renderAccountUi();
+    syncThinkingUi();
     syncTopbarAndPopover();
   }
 
-  function renderAccountStrip() {
-    if (!ui.acctStrip) return;
+  function updateAccountTriggerOnly() {
+    if (!ui.acctTrigger) return;
     const activeSlot = getActiveSlot();
-    ACCOUNT_SLOTS.forEach((slot, idx) => {
-      const btn = ui.acctButtons[idx];
-      if (!btn) return;
-      const label = getSlotDisplayLabel(slot);
-      setTextIfChanged(btn, label);
-      const title = `${label} (Slot ${slot}) - click to switch`;
-      if (btn.title !== title) btn.title = title;
-      setAttrIfChanged(btn, 'data-active', slot === activeSlot ? '1' : '0');
-    });
+    const label = getSlotDisplayLabel(activeSlot);
+    setTextIfChanged(ui.acctAvatarEl, getSlotInitial(activeSlot));
+    setTextIfChanged(ui.acctTriggerNameEl, label);
+    const title = `${label} (u/${activeSlot})`;
+    if (ui.acctTrigger.title !== title) ui.acctTrigger.title = title;
   }
 
-  function renderLabelEditorRows() {
-    if (!ui.labelRowsWrap) return;
-    while (ui.labelRowsWrap.firstChild) ui.labelRowsWrap.firstChild.remove();
-    for (const slot of ACCOUNT_SLOTS) {
-      const entry = state.accounts[String(slot)];
-      const row = el('div', 'ais-field');
-      const lbl = el('div', 'ais-label', `Slot ${slot} ${entry.captured ? `(${entry.captured})` : ''}`);
-      const inp = el('input', 'ais-input');
-      inp.type = 'text';
-      inp.placeholder = stripGmailSuffix(entry.captured) || `Account ${slot + 1}`;
-      inp.value = entry.custom || '';
-      inp.addEventListener('input', () => {
-        state.accounts[String(slot)].custom = inp.value;
-        gmSet(STORAGE_KEYS.ACCOUNTS, state.accounts);
-        renderAccountStrip();
-      });
-      row.append(lbl, inp);
-      ui.labelRowsWrap.append(row);
+  function renderAccountUi() {
+    updateAccountTriggerOnly();
+    if (!ui.acctListWrap) return;
+
+    const activeSlot = getActiveSlot();
+    const slots = getSortedAccountSlots();
+
+    if (ui.acctManageBtn) {
+      setTextIfChanged(ui.acctManageBtn, state.accountManageMode ? 'Done' : 'Manage');
+      setAttrIfChanged(ui.acctManageBtn, 'data-active', state.accountManageMode ? '1' : '0');
+    }
+
+    if (ui.keepChatSwitch) {
+      setAttrIfChanged(ui.keepChatSwitch, 'aria-checked', state.prefs.keepChat ? 'true' : 'false');
+    }
+
+    while (ui.acctListWrap.firstChild) ui.acctListWrap.firstChild.remove();
+
+    for (const slot of slots) {
+      const key = String(slot);
+      const entry = state.accounts[key] || { captured: '', custom: '' };
+      const isCurrent = slot === activeSlot;
+      const displayName = getSlotDisplayLabel(slot);
+
+      if (state.accountManageMode) {
+        const row = el('div', 'ais-acct-manage-row');
+        const topLine = el('div', 'ais-field-row');
+        const subText = entry.captured ? `u/${slot} (${entry.captured})` : `u/${slot} (not captured yet)`;
+        topLine.append(el('span', 'ais-muted-note', subText));
+        row.append(topLine);
+
+        const controls = el('div', 'ais-acct-manage-controls');
+        const inp = el('input', 'ais-input');
+        inp.type = 'text';
+        inp.placeholder = stripGmailSuffix(entry.captured) || `Account ${slot + 1}`;
+        inp.value = entry.custom || '';
+        inp.addEventListener('input', () => {
+          if (!state.accounts[key]) state.accounts[key] = { captured: '', custom: '' };
+          state.accounts[key].custom = inp.value;
+          saveAccountsState();
+          updateAccountTriggerOnly();
+        });
+
+        const removeBtn = makeButton('Remove', () => {
+          if (isCurrent) return;
+          delete state.accounts[key];
+          saveAccountsState();
+          renderAccountUi();
+        }, 'ais-btn-danger ais-btn-compact');
+        removeBtn.disabled = isCurrent;
+        if (isCurrent) removeBtn.title = 'Switch accounts to remove the active slot';
+
+        controls.append(inp, removeBtn);
+        row.append(controls);
+        ui.acctListWrap.append(row);
+      } else {
+        const item = el('button', 'ais-acct-item');
+        item.type = 'button';
+        item.setAttribute('data-active', isCurrent ? '1' : '0');
+        item.addEventListener('click', () => {
+          if (isCurrent) {
+            toggleAccountPopover(false);
+            return;
+          }
+          switchToAccountSlot(slot);
+        });
+
+        const left = el('div', 'ais-acct-item-left');
+        left.append(el('span', 'ais-acct-avatar', getSlotInitial(slot)));
+
+        const meta = el('div', 'ais-acct-item-meta');
+        meta.append(el('span', 'ais-acct-item-name', displayName));
+        if (entry.captured && entry.captured.toLowerCase() !== displayName.toLowerCase()) {
+          meta.append(el('span', 'ais-acct-item-sub', entry.captured));
+        }
+        left.append(meta);
+
+        const badge = el('span', 'ais-acct-slot-badge', isCurrent ? `u/${slot} (active)` : `u/${slot}`);
+        item.append(left, badge);
+        ui.acctListWrap.append(item);
+      }
+    }
+  }
+
+  function syncThinkingUi() {
+    if (!ui.thinkingSelect || !ui.thinkingFallbackBtn) return;
+    const refs = state.nativeRefs;
+    const modelId = extractModelId(refs.modelBtn);
+    const hasNativeSelect = Boolean(refs.thinkingSelect && isElementUsable(refs.thinkingSelect));
+    const currentText = hasNativeSelect ? getThinkingDisplayText(refs.thinkingSelect) : '';
+    const hasBudget = Boolean(refs.thinkingBudgetEl);
+
+    if (hasNativeSelect) {
+      const options = state.thinkingOptionsModelId === modelId && state.thinkingOptions.length
+        ? [...state.thinkingOptions]
+        : (currentText ? [currentText] : []);
+
+      if (currentText && !options.some((o) => o.toLowerCase() === currentText.toLowerCase())) {
+        options.unshift(currentText);
+      }
+
+      if (options.length) {
+        setDisplayIfChanged(ui.thinkingSelect, '');
+        setDisplayIfChanged(ui.thinkingFallbackBtn, 'none');
+        ui.thinkingSelect.disabled = false;
+
+        if (document.activeElement !== ui.thinkingSelect) {
+          const sig = options.join('\0');
+          if (ui.thinkingSelect.dataset.aisSig !== sig) {
+            while (ui.thinkingSelect.firstChild) ui.thinkingSelect.firstChild.remove();
+            for (const label of options) {
+              const opt = document.createElement('option');
+              opt.value = label;
+              opt.textContent = label;
+              ui.thinkingSelect.append(opt);
+            }
+            ui.thinkingSelect.dataset.aisSig = sig;
+          }
+          const activeOpt = options.find((o) => o.toLowerCase() === currentText.toLowerCase());
+          if (activeOpt && ui.thinkingSelect.value !== activeOpt) {
+            ui.thinkingSelect.value = activeOpt;
+          }
+        }
+      } else {
+        setDisplayIfChanged(ui.thinkingSelect, 'none');
+        setDisplayIfChanged(ui.thinkingFallbackBtn, '');
+        const open = document.documentElement?.getAttribute(REVEAL_ATTR) === 'thinking';
+        setTextIfChanged(ui.thinkingFallbackBtn, open ? 'Hide' : 'Configure...');
+        setAttrIfChanged(ui.thinkingFallbackBtn, 'data-active', open ? '1' : '0');
+        ui.thinkingFallbackBtn.disabled = false;
+      }
+    } else if (hasBudget) {
+      setDisplayIfChanged(ui.thinkingSelect, 'none');
+      setDisplayIfChanged(ui.thinkingFallbackBtn, '');
+      const open = document.documentElement?.getAttribute(REVEAL_ATTR) === 'thinking';
+      setTextIfChanged(ui.thinkingFallbackBtn, open ? 'Hide' : 'Configure...');
+      setAttrIfChanged(ui.thinkingFallbackBtn, 'data-active', open ? '1' : '0');
+      ui.thinkingFallbackBtn.disabled = false;
+    } else {
+      setDisplayIfChanged(ui.thinkingSelect, '');
+      setDisplayIfChanged(ui.thinkingFallbackBtn, 'none');
+      ui.thinkingSelect.disabled = true;
+      if (ui.thinkingSelect.dataset.aisSig !== '__none__') {
+        while (ui.thinkingSelect.firstChild) ui.thinkingSelect.firstChild.remove();
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Not available';
+        ui.thinkingSelect.append(opt);
+        ui.thinkingSelect.dataset.aisSig = '__none__';
+      }
+    }
+
+    if (ui.thinkingNoteEl) {
+      setTextIfChanged(ui.thinkingNoteEl, state.thinkingNote);
+      setDisplayIfChanged(ui.thinkingNoteEl, state.thinkingNote ? '' : 'none');
     }
   }
 
@@ -3610,12 +4780,20 @@
     if (!state.active || !ui.topbar) return;
     findToolbarOrMenuControls();
 
+    const revealMode = document.documentElement?.getAttribute(REVEAL_ATTR);
     if (
-      document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' &&
+      revealMode === 'model' &&
       state.modelRevealOpenedAt > 0 &&
       performance.now() - state.modelRevealOpenedAt > 350 &&
       !hasOpenInlineModelPanel() &&
       !hasOpenModelOverlay()
+    ) {
+      clearRevealMode();
+    } else if (
+      revealMode === 'account' &&
+      state.accountRevealOpenedAt > 0 &&
+      performance.now() - state.accountRevealOpenedAt > 350 &&
+      !hasOpenNativeAccountOverlay()
     ) {
       clearRevealMode();
     }
@@ -3625,58 +4803,27 @@
 
     setAttrIfChanged(ui.newChatBtn, 'data-active', isNewChatRoute() ? '1' : '0');
     setAttrIfChanged(ui.libraryBtn, 'data-active', inLibrary ? '1' : '0');
+    setDisplayIfChanged(ui.centerZone, inLibrary ? 'none' : '');
 
-    if (ui.modelBtn) {
-      if (inLibrary) {
-        setDisplayIfChanged(ui.modelBtn, 'none');
-      } else {
-        setDisplayIfChanged(ui.modelBtn, '');
-        const rawModel = extractModelDisplayName(refs.modelBtn);
-        const label = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''}` : 'Model';
-        setTextIfChanged(ui.modelBtn, label);
-        ui.modelBtn.disabled = !refs.modelBtn;
-        const modelOpen = (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' && hasOpenInlineModelPanel()) || hasOpenModelOverlay();
-        setAttrIfChanged(ui.modelBtn, 'data-active', modelOpen ? '1' : '0');
-      }
+    if (!inLibrary) {
+      const rawModel = extractModelDisplayName(refs.modelBtn);
+      const label = rawModel ? `${rawModel.slice(0, 26)}${rawModel.length > 26 ? '...' : ''}` : 'Model';
+      setTextIfChanged(ui.modelNameEl, label);
+      ui.modelBtn.disabled = !refs.modelBtn;
+      const modelOpen = (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' && hasOpenInlineModelPanel()) || hasOpenModelOverlay();
+      setAttrIfChanged(ui.modelBtn, 'data-active', modelOpen ? '1' : '0');
+
+      const saveUi = resolveSaveUiState();
+      setTextIfChanged(ui.saveBtn, saveUi.text);
+      ui.saveBtn.disabled = saveUi.disabled;
+      setAttrIfChanged(ui.saveBtn, 'data-unsaved', saveUi.unsaved ? '1' : '0');
+      if (ui.saveBtn.title !== saveUi.title) ui.saveBtn.title = saveUi.title;
+
+      ui.shareBtn.disabled = !isElementUsable(refs.shareBtn);
+
+      const tokText = refs.tokenEl ? refs.tokenEl.textContent.replace(/\s+/g, ' ').trim() : '';
+      setTextIfChanged(ui.tokenReadout, tokText || '0 tokens');
     }
-
-    if (ui.saveBtn) {
-      if (inLibrary) {
-        setDisplayIfChanged(ui.saveBtn, 'none');
-      } else {
-        setDisplayIfChanged(ui.saveBtn, '');
-        const saveUi = resolveSaveUiState();
-        setTextIfChanged(ui.saveBtn, saveUi.text);
-        ui.saveBtn.disabled = saveUi.disabled;
-        setAttrIfChanged(ui.saveBtn, 'data-active', saveUi.active ? '1' : '0');
-        if (ui.saveBtn.title !== saveUi.title) ui.saveBtn.title = saveUi.title;
-      }
-    }
-
-    if (ui.shareBtn) {
-      if (inLibrary) {
-        setDisplayIfChanged(ui.shareBtn, 'none');
-      } else {
-        setDisplayIfChanged(ui.shareBtn, '');
-        ui.shareBtn.disabled = !isElementUsable(refs.shareBtn);
-      }
-    }
-
-    if (ui.tokenPill) {
-      if (inLibrary) {
-        setDisplayIfChanged(ui.tokenPill, 'none');
-      } else {
-        const tokText = refs.tokenEl ? refs.tokenEl.textContent.replace(/\s+/g, ' ').trim() : '';
-        setDisplayIfChanged(ui.tokenPill, '');
-        setTextIfChanged(ui.tokenPill, tokText || '—');
-      }
-    }
-
-    if (ui.settingsBtn) {
-      setDisplayIfChanged(ui.settingsBtn, inLibrary ? 'none' : '');
-    }
-
-    setAttrIfChanged(ui.keepChatBtn, 'data-active', state.prefs.keepChat ? '1' : '0');
 
     if (state.settingsOpen && !inLibrary) {
       if (ui.sysPromptTa && document.activeElement !== ui.sysPromptTa && !state.sysSyncRunning && !state.sysSyncDebounceTimer) {
@@ -3689,6 +4836,7 @@
           if (ui.sysPromptTa.value !== fallback) ui.sysPromptTa.value = fallback;
         }
       }
+
       if (ui.sysStatusEl) {
         setTextIfChanged(
           ui.sysStatusEl,
@@ -3697,26 +4845,23 @@
             : 'No saved default'
         );
       }
-      if (ui.thinkingBtn) {
-        const thinkText = getThinkingDisplayText(refs.thinkingSelect);
-        setTextIfChanged(ui.thinkingBtn, thinkText || 'Native Default');
-        ui.thinkingBtn.disabled = !refs.thinkingSelect;
-      }
-      if (ui.groundingToggleBtn) {
+
+      syncThinkingUi();
+
+      if (ui.groundingSwitch) {
         const on = isSwitchChecked(refs.groundingBtn);
-        setTextIfChanged(ui.groundingToggleBtn, on === null ? '—' : (on ? 'ON' : 'OFF'));
-        setAttrIfChanged(ui.groundingToggleBtn, 'data-active', on ? '1' : '0');
-        ui.groundingToggleBtn.disabled = !refs.groundingBtn;
+        setAttrIfChanged(ui.groundingSwitch, 'aria-checked', on ? 'true' : 'false');
+        ui.groundingSwitch.disabled = !refs.groundingBtn;
       }
-      if (ui.urlContextToggleBtn) {
+
+      if (ui.urlContextSwitch) {
         const on = isSwitchChecked(refs.urlContextBtn);
-        setTextIfChanged(ui.urlContextToggleBtn, on === null ? '—' : (on ? 'ON' : 'OFF'));
-        setAttrIfChanged(ui.urlContextToggleBtn, 'data-active', on ? '1' : '0');
-        ui.urlContextToggleBtn.disabled = !refs.urlContextBtn;
+        setAttrIfChanged(ui.urlContextSwitch, 'aria-checked', on ? 'true' : 'false');
+        ui.urlContextSwitch.disabled = !refs.urlContextBtn;
       }
     }
 
-    renderAccountStrip();
+    updateAccountTriggerOnly();
   }
 
   function buildTopbarAndPopovers() {
@@ -3726,63 +4871,63 @@
     topbar.id = UI_IDS.TOPBAR;
     ui.topbar = topbar;
 
-    const leftGroup = el('div', 'ais-group ais-group-left');
-    ui.newChatBtn = makeButton('New Chat', () => triggerSpaNav('/prompts/new_chat'));
-    ui.libraryBtn = makeButton('Library', () => triggerSpaNav('/library'));
-    ui.modelBtn = makeButton('Model', () => {
-      if (state.settingsOpen) toggleSettingsPopover(false);
-      if (state.labelEditorOpen) toggleLabelEditor(false);
-      ensureRunSettingsMounted();
-      findToolbarOrMenuControls();
-      openNativeControlWithRevealFallback(state.nativeRefs.modelBtn, 'model');
-    });
+    // Zone 1: Primary navigation tabs.
+    const leftZone = el('div', 'ais-zone ais-zone-left');
+    ui.newChatBtn = el('button', 'ais-nav-tab', 'New Chat');
+    ui.newChatBtn.type = 'button';
+    ui.newChatBtn.addEventListener('click', () => triggerSpaNav('/prompts/new_chat'));
+
+    ui.libraryBtn = el('button', 'ais-nav-tab', 'Library');
+    ui.libraryBtn.type = 'button';
+    ui.libraryBtn.addEventListener('click', () => triggerSpaNav('/library'));
+
+    leftZone.append(ui.newChatBtn, ui.libraryBtn);
+
+    // Zone 2: Current chat configuration, readout, and actions.
+    const centerZone = el('div', 'ais-zone ais-zone-center');
+    ui.centerZone = centerZone;
+
+    const configCluster = el('div', 'ais-cluster');
+    ui.modelBtn = makeButton('', openModelPicker, 'ais-btn-model');
     ui.modelBtn.title = 'Switch model';
-    ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover());
-    ui.saveBtn = makeButton('Save', () => { triggerSaveAction(); });
+    ui.modelNameEl = el('span', 'ais-model-name', 'Model');
+    ui.modelBtn.append(ui.modelNameEl, el('span', 'ais-caret', '\u25be'));
+    ui.modelBtn.textContent = '';
+    ui.modelBtn.append(ui.modelNameEl, el('span', 'ais-caret', '\u25be'));
+
+    ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover(), 'ais-btn-ghost');
+    configCluster.append(ui.modelBtn, ui.settingsBtn);
+
+    const actionCluster = el('div', 'ais-cluster');
+    ui.tokenReadout = el('span', 'ais-token-readout', '0 tokens');
+    ui.saveBtn = makeButton('Save', () => { triggerSaveAction(); }, 'ais-btn-save');
     ui.shareBtn = makeButton('Share', () => {
       findToolbarOrMenuControls();
       state.nativeRefs.shareBtn?.click();
-    });
-    ui.tokenPill = el('span', 'ais-token-pill', '—');
+    }, 'ais-btn-ghost');
+    actionCluster.append(ui.tokenReadout, ui.saveBtn, ui.shareBtn);
 
-    leftGroup.append(
-      ui.newChatBtn,
-      ui.libraryBtn,
-      ui.modelBtn,
-      ui.settingsBtn,
-      ui.saveBtn,
-      ui.shareBtn,
-      ui.tokenPill
-    );
+    centerZone.append(configCluster, el('span', 'ais-vsep'), actionCluster);
 
-    const rightGroup = el('div', 'ais-group ais-group-right');
-    ui.keepChatBtn = makeButton('Keep chat', () => {
-      state.prefs.keepChat = !state.prefs.keepChat;
-      gmSet(STORAGE_KEYS.PREFS, state.prefs);
-      syncTopbarAndPopover();
-    });
-    ui.keepChatBtn.title = 'When ON, switching accounts keeps the current chat/library path';
+    // Zone 3: Single account dropdown trigger.
+    const rightZone = el('div', 'ais-zone ais-zone-right');
+    ui.acctTrigger = makeButton('', () => toggleAccountPopover(), 'ais-btn-acct');
+    ui.acctAvatarEl = el('span', 'ais-acct-avatar', '1');
+    ui.acctTriggerNameEl = el('span', 'ais-acct-trigger-name', 'Account 1');
+    ui.acctTrigger.textContent = '';
+    ui.acctTrigger.append(ui.acctAvatarEl, ui.acctTriggerNameEl, el('span', 'ais-caret', '\u25be'));
+    rightZone.append(ui.acctTrigger);
 
-    ui.acctStrip = el('div', 'ais-acct-strip');
-    ui.acctButtons = ACCOUNT_SLOTS.map((slot) => {
-      const btn = makeButton(getSlotDisplayLabel(slot), () => switchToAccountSlot(slot), 'ais-acct-btn');
-      ui.acctStrip.append(btn);
-      return btn;
-    });
+    topbar.append(leftZone, centerZone, rightZone);
 
-    ui.editLabelsBtn = makeButton('Edit', () => toggleLabelEditor());
-    ui.editLabelsBtn.title = 'Edit account display labels';
-
-    rightGroup.append(ui.keepChatBtn, ui.acctStrip, ui.editLabelsBtn);
-    topbar.append(leftGroup, rightGroup);
-
+    // Chat Settings popover.
     const pop = el('div', 'ais-popover');
     pop.id = UI_IDS.SETTINGS_POPOVER;
     pop.setAttribute('data-open', '0');
     ui.settingsPopover = pop;
 
     const popTitle = el('div', 'ais-pop-title');
-    popTitle.append(el('span', '', 'Chat Settings'), makeButton('Close', () => toggleSettingsPopover(false)));
+    popTitle.append(el('span', '', 'Chat Settings'), makeButton('Close', () => toggleSettingsPopover(false), 'ais-btn-ghost ais-btn-compact'));
 
     const sysField = el('div', 'ais-field');
     const sysHeader = el('div', 'ais-field-row');
@@ -3800,7 +4945,7 @@
       scheduleDebouncedSystemPromptSync(ui.sysPromptTa.value);
     });
 
-    const sysActions = el('div', 'ais-field-row');
+    const sysActions = el('div', 'ais-sys-actions');
     ui.sysClearBtn = makeButton('Clear', () => {
       clearTimeout(state.sysSyncDebounceTimer);
       state.sysSyncDebounceTimer = null;
@@ -3808,7 +4953,17 @@
       state.sessionSystemPrompt = '';
       state.sysDraftHref = location.href;
       syncSystemPromptToNative('').then(() => scheduleMoreSaveProbe(500));
-    });
+    }, 'ais-btn-compact');
+
+    ui.sysLoadDefaultBtn = makeButton('Use Default', () => {
+      clearTimeout(state.sysSyncDebounceTimer);
+      state.sysSyncDebounceTimer = null;
+      ui.sysPromptTa.value = state.defaultSystemPrompt;
+      state.sessionSystemPrompt = state.defaultSystemPrompt;
+      state.sysDraftHref = location.href;
+      syncSystemPromptToNative(state.defaultSystemPrompt).then(() => scheduleMoreSaveProbe(500));
+    }, 'ais-btn-compact');
+
     ui.sysSaveDefaultBtn = makeButton('Save as Default', () => {
       clearTimeout(state.sysSyncDebounceTimer);
       state.sysSyncDebounceTimer = null;
@@ -3818,92 +4973,189 @@
       gmSet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, state.defaultSystemPrompt);
       syncSystemPromptToNative(state.defaultSystemPrompt).then(() => scheduleMoreSaveProbe(500));
       syncTopbarAndPopover();
-    });
-    const sysLoadDefaultBtn = makeButton('Use Default', () => {
-      clearTimeout(state.sysSyncDebounceTimer);
-      state.sysSyncDebounceTimer = null;
-      ui.sysPromptTa.value = state.defaultSystemPrompt;
-      state.sessionSystemPrompt = state.defaultSystemPrompt;
-      state.sysDraftHref = location.href;
-      syncSystemPromptToNative(state.defaultSystemPrompt).then(() => scheduleMoreSaveProbe(500));
-    });
-    sysActions.append(ui.sysClearBtn, sysLoadDefaultBtn, ui.sysSaveDefaultBtn);
+    }, 'ais-btn-compact ais-btn-push');
+
+    sysActions.append(ui.sysClearBtn, ui.sysLoadDefaultBtn, ui.sysSaveDefaultBtn);
     sysField.append(sysHeader, ui.sysPromptTa, sysActions);
 
+    // Thinking Level (inline native <select>, anchored fallback for budget sliders).
+    const thinkSection = el('div', 'ais-field');
     const thinkRow = el('div', 'ais-field-row');
-    thinkRow.append(el('span', 'ais-label', 'Thinking Level'));
-    ui.thinkingBtn = makeButton('Native Default', () => {
-      ensureRunSettingsMounted();
-      findToolbarOrMenuControls();
-      openNativeControlWithRevealFallback(state.nativeRefs.thinkingSelect, 'thinking');
-    });
-    thinkRow.append(ui.thinkingBtn);
+    ui.thinkingRow = thinkRow;
+    thinkRow.append(el('span', 'ais-row-title', 'Thinking Level'));
 
+    ui.thinkingSelect = el('select', 'ais-select ais-select-compact');
+    ui.thinkingSelect.setAttribute('aria-label', 'Thinking Level');
+    ui.thinkingSelect.addEventListener('change', () => {
+      const val = ui.thinkingSelect.value;
+      if (!val) return;
+      const modelId = extractModelId(state.nativeRefs.modelBtn);
+      if (isNewChatRoute() && modelId) {
+        state.newChatAppliedModels.add(`${location.pathname}${location.search}|${modelId}`);
+      }
+      applyThinkingLevelToNative(val, { savePref: true, modelIdOverride: modelId });
+    });
+
+    ui.thinkingFallbackBtn = makeButton('Configure...', openAnchoredThinkingFallback, 'ais-btn-compact');
+    setDisplayIfChanged(ui.thinkingFallbackBtn, 'none');
+
+    thinkRow.append(ui.thinkingSelect, ui.thinkingFallbackBtn);
+    ui.thinkingNoteEl = el('div', 'ais-muted-note', '');
+    setDisplayIfChanged(ui.thinkingNoteEl, 'none');
+    thinkSection.append(thinkRow, ui.thinkingNoteEl);
+
+    // Grounding & URL Context toggles (remembered per user for new chats).
     const groundRow = el('div', 'ais-field-row');
-    groundRow.append(el('span', 'ais-label', 'Grounding with Google'));
-    ui.groundingToggleBtn = makeButton('OFF', () => {
+    groundRow.append(el('span', 'ais-row-title', 'Grounding with Google'));
+    ui.groundingSwitch = makeToggleSwitch(false, 'Grounding with Google Search', () => {
       ensureRunSettingsMounted();
       findToolbarOrMenuControls();
-      state.nativeRefs.groundingBtn?.click();
-      setTimeout(syncTopbarAndPopover, 120);
-      scheduleMoreSaveProbe(600);
+      const ctrl = state.nativeRefs.groundingBtn;
+      if (!ctrl || !isElementUsable(ctrl)) return;
+      const before = isSwitchChecked(ctrl);
+      ctrl.click();
+      setTimeout(() => {
+        const after = isSwitchChecked(state.nativeRefs.groundingBtn);
+        state.prefs.groundingDefault = after !== null ? after : !before;
+        savePrefsState();
+        syncTopbarAndPopover();
+        scheduleMoreSaveProbe(600);
+      }, 90);
     });
-    groundRow.append(ui.groundingToggleBtn);
+    groundRow.append(ui.groundingSwitch);
 
     const urlRow = el('div', 'ais-field-row');
-    urlRow.append(el('span', 'ais-label', 'URL Context'));
-    ui.urlContextToggleBtn = makeButton('OFF', () => {
+    urlRow.append(el('span', 'ais-row-title', 'URL Context'));
+    ui.urlContextSwitch = makeToggleSwitch(false, 'URL Context', () => {
       ensureRunSettingsMounted();
       findToolbarOrMenuControls();
-      state.nativeRefs.urlContextBtn?.click();
-      setTimeout(syncTopbarAndPopover, 120);
-      scheduleMoreSaveProbe(600);
+      const ctrl = state.nativeRefs.urlContextBtn;
+      if (!ctrl || !isElementUsable(ctrl)) return;
+      const before = isSwitchChecked(ctrl);
+      ctrl.click();
+      setTimeout(() => {
+        const after = isSwitchChecked(state.nativeRefs.urlContextBtn);
+        state.prefs.urlContextDefault = after !== null ? after : !before;
+        savePrefsState();
+        syncTopbarAndPopover();
+        scheduleMoreSaveProbe(600);
+      }, 90);
     });
-    urlRow.append(ui.urlContextToggleBtn);
+    urlRow.append(ui.urlContextSwitch);
 
+    const defaultsHint = el('div', 'ais-muted-note', 'Thinking level (per model) and tool toggles are remembered for new chats.');
+
+    // Reset Script Data at the bottom of Chat Settings.
     const resetSection = el('div', 'ais-field');
     ui.resetDataBtn = makeButton('Reset Script Data', () => {
       state.resetConfirmArmed = !state.resetConfirmArmed;
-      ui.resetDataBtn.setAttribute('data-armed', state.resetConfirmArmed ? '1' : '0');
-      ui.resetConfirmRow.style.display = state.resetConfirmArmed ? 'flex' : 'none';
-    }, 'ais-btn-danger');
+      setAttrIfChanged(ui.resetDataBtn, 'data-armed', state.resetConfirmArmed ? '1' : '0');
+      setAttrIfChanged(ui.resetConfirmBox, 'data-open', state.resetConfirmArmed ? '1' : '0');
+    }, 'ais-btn-danger ais-btn-block');
 
-    ui.resetConfirmRow = el('div', 'ais-field-row');
-    ui.resetConfirmRow.style.display = 'none';
-    ui.resetConfirmYesBtn = makeButton('Confirm Reset', () => resetAllScriptData(true), 'ais-btn-danger');
+    const resetHint = el('div', 'ais-muted-note', 'Clears saved system prompt, thinking and tool defaults, and account labels.');
+
+    ui.resetConfirmBox = el('div', 'ais-confirm-box');
+    ui.resetConfirmBox.setAttribute('data-open', '0');
+    ui.resetConfirmBox.append(el('span', 'ais-muted-note', 'Clear all saved script data?'));
+    const resetActions = el('div', 'ais-confirm-actions');
+    ui.resetConfirmYesBtn = makeButton('Confirm Reset', () => resetAllScriptData(true), 'ais-btn-danger ais-btn-compact');
     const resetCancelBtn = makeButton('Cancel', () => {
       state.resetConfirmArmed = false;
-      ui.resetDataBtn.setAttribute('data-armed', '0');
-      ui.resetConfirmRow.style.display = 'none';
-    });
-    ui.resetConfirmRow.append(el('span', 'ais-muted-note', 'Clear all saved data?'), resetCancelBtn, ui.resetConfirmYesBtn);
-    resetSection.append(ui.resetDataBtn, ui.resetConfirmRow);
+      setAttrIfChanged(ui.resetDataBtn, 'data-armed', '0');
+      setAttrIfChanged(ui.resetConfirmBox, 'data-open', '0');
+    }, 'ais-btn-compact');
+    resetActions.append(resetCancelBtn, ui.resetConfirmYesBtn);
+    ui.resetConfirmBox.append(resetActions);
+
+    resetSection.append(ui.resetDataBtn, resetHint, ui.resetConfirmBox);
 
     pop.append(
       popTitle,
       el('div', 'ais-divider'),
       sysField,
       el('div', 'ais-divider'),
-      thinkRow,
+      thinkSection,
       groundRow,
       urlRow,
+      defaultsHint,
       el('div', 'ais-divider'),
       resetSection
     );
 
-    const labelPop = el('div', 'ais-popover');
-    labelPop.id = UI_IDS.LABEL_EDITOR;
-    labelPop.setAttribute('data-open', '0');
-    ui.labelEditor = labelPop;
+    // Unified Account dropdown popover.
+    const acctPop = el('div', 'ais-popover');
+    acctPop.id = UI_IDS.ACCOUNT_POPOVER;
+    acctPop.setAttribute('data-open', '0');
+    ui.accountPopover = acctPop;
 
-    const labelTitle = el('div', 'ais-pop-title');
-    labelTitle.append(el('span', '', 'Account Slot Labels (0 - 5)'), makeButton('Done', () => toggleLabelEditor(false)));
-    ui.labelRowsWrap = el('div', 'ais-field');
-    labelPop.append(labelTitle, el('div', 'ais-divider'), ui.labelRowsWrap);
+    const acctTitle = el('div', 'ais-pop-title');
+    acctTitle.append(el('span', '', 'Accounts'));
+    ui.acctManageBtn = makeButton('Manage', () => {
+      state.accountManageMode = !state.accountManageMode;
+      renderAccountUi();
+    }, 'ais-btn-ghost ais-btn-compact');
+    acctTitle.append(ui.acctManageBtn);
 
-    document.body.append(topbar, pop, labelPop);
-    renderLabelEditorRows();
+    ui.acctListWrap = el('div', 'ais-acct-list');
+
+    const keepRow = el('div', 'ais-field-row');
+    const keepText = el('div', 'ais-field-stack');
+    keepText.append(
+      el('span', 'ais-row-title', 'Keep current page when switching'),
+      el('span', 'ais-muted-note', 'When off, switching opens a new chat')
+    );
+    ui.keepChatSwitch = makeToggleSwitch(state.prefs.keepChat, 'Keep current page when switching', () => {
+      state.prefs.keepChat = !state.prefs.keepChat;
+      savePrefsState();
+      renderAccountUi();
+    });
+    keepRow.append(keepText, ui.keepChatSwitch);
+
+    const acctActions = el('div', 'ais-field');
+    ui.addAcctBtn = makeButton('Add / Sign in account', () => {
+      const target = `${location.origin}/prompts/new_chat`;
+      location.assign(`https://accounts.google.com/AddSession?continue=${encodeURIComponent(target)}`);
+    }, 'ais-btn-ghost ais-btn-block');
+
+    ui.nativeAcctMenuBtn = makeButton('Google account menu', openNativeAccountMenu, 'ais-btn-ghost ais-btn-block');
+    ui.nativeAcctMenuBtn.title = 'Open AI Studio native account switcher to discover other signed-in sessions';
+
+    ui.signOutBtn = makeButton('Sign out of all accounts', () => {
+      state.signOutConfirmArmed = !state.signOutConfirmArmed;
+      setAttrIfChanged(ui.signOutBtn, 'data-armed', state.signOutConfirmArmed ? '1' : '0');
+      setAttrIfChanged(ui.signOutConfirmBox, 'data-open', state.signOutConfirmArmed ? '1' : '0');
+    }, 'ais-btn-danger ais-btn-block');
+
+    ui.signOutConfirmBox = el('div', 'ais-confirm-box');
+    ui.signOutConfirmBox.setAttribute('data-open', '0');
+    ui.signOutConfirmBox.append(el('span', 'ais-muted-note', 'Google signs out all accounts in this browser and resets slot order. Saved account labels will be cleared; preferences stay.'));
+    const signOutActions = el('div', 'ais-confirm-actions');
+    const signOutCancelBtn = makeButton('Cancel', () => {
+      state.signOutConfirmArmed = false;
+      setAttrIfChanged(ui.signOutBtn, 'data-armed', '0');
+      setAttrIfChanged(ui.signOutConfirmBox, 'data-open', '0');
+    }, 'ais-btn-compact');
+    ui.signOutConfirmYesBtn = makeButton('Sign out all', () => { triggerSignOutAll(); }, 'ais-btn-danger ais-btn-compact');
+    signOutActions.append(signOutCancelBtn, ui.signOutConfirmYesBtn);
+    ui.signOutConfirmBox.append(signOutActions);
+
+    acctActions.append(ui.addAcctBtn, ui.nativeAcctMenuBtn, ui.signOutBtn, ui.signOutConfirmBox);
+
+    acctPop.append(
+      acctTitle,
+      ui.acctListWrap,
+      el('div', 'ais-divider'),
+      keepRow,
+      el('div', 'ais-divider'),
+      acctActions
+    );
+
+    document.body.append(topbar, pop, acctPop);
+    ensureActiveSlotRegistered();
+    renderAccountUi();
     syncTopbarAndPopover();
+    updateAnchorVars();
   }
 
   function destroyCustomUi() {
@@ -3911,9 +5163,11 @@
       document.getElementById(id)?.remove();
     }
     for (const k of Object.keys(ui)) ui[k] = null;
-    ui.acctButtons = [];
     state.settingsOpen = false;
-    state.labelEditorOpen = false;
+    state.accountOpen = false;
+    state.accountManageMode = false;
+    state.signOutConfirmArmed = false;
+    state.resetConfirmArmed = false;
   }
 
   function syncRouteAttribute() {
@@ -3930,16 +5184,18 @@
       state.syncScheduled = false;
       state.syncRafId = null;
       if (!state.active) return;
+
       syncRouteAttribute();
       buildTopbarAndPopovers();
       detectNativeLeftNavbar();
       detectNativePromptToolbar();
       detectAndHideZeroStateShowcase();
       detectAndHideStrayRightArrow();
+      detectAndStyleRateLimitCards();
       processThinkingBlocks();
       processTurnActionLabels();
       tryCaptureActiveAccountLabel();
-      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model') updateModelAnchorVar();
+      updateAnchorVars();
       syncTopbarAndPopover();
       syncAllTurnEditors();
 
@@ -3949,8 +5205,24 @@
         if (!isLibraryRoute()) scheduleMoreSaveProbe(750);
       }
 
-      if (isNewChatRoute() && state.newChatAppliedKey !== `${location.pathname}${location.search}` && !state.newChatTimer) {
-        scheduleNewChatDefaults();
+      if (isNewChatRoute() && turnCount === 0) {
+        const modelId = extractModelId(state.nativeRefs.modelBtn);
+        if (modelId && modelId !== state.lastNewChatModelId) {
+          state.lastNewChatModelId = modelId;
+          state.thinkingOptionsModelId = '';
+          state.thinkingNote = '';
+          scheduleNewChatDefaults(280);
+          if (state.settingsOpen) {
+            setTimeout(() => {
+              if (state.active && state.settingsOpen && !isAnyProbeBusy()) probeThinkingOptionsSilently();
+            }, 340);
+          }
+        } else if (!state.newChatTimer) {
+          const sessionKey = `${location.pathname}${location.search}`;
+          if (state.newChatToolsAppliedKey !== sessionKey || state.newChatSysAppliedKey !== sessionKey) {
+            scheduleNewChatDefaults(240);
+          }
+        }
       }
     });
   }
@@ -3965,24 +5237,22 @@
     const html = document.documentElement;
     if (html) {
       html.style.removeProperty('--ais-model-left');
+      html.style.removeProperty('--ais-settings-left');
+      html.style.removeProperty('--ais-thinking-left');
+      html.style.removeProperty('--ais-thinking-top');
       for (const attr of [...html.attributes]) {
         if (attr.name.startsWith('data-ais-')) html.removeAttribute(attr.name);
       }
     }
-    for (const elNode of document.querySelectorAll(
-      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${ROUTE_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${MORE_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}], [${LIBRARY_FLEX_ATTR}]`
-    )) {
-      elNode.removeAttribute(SCOPE_ATTR);
-      elNode.removeAttribute(BOOT_ATTR);
-      elNode.removeAttribute(ROUTE_ATTR);
-      elNode.removeAttribute(REVEAL_ATTR);
-      elNode.removeAttribute(SYS_SYNC_ATTR);
-      elNode.removeAttribute(MORE_SYNC_ATTR);
-      elNode.removeAttribute(NATIVE_NAV_ATTR);
-      elNode.removeAttribute(NATIVE_TOOLBAR_ATTR);
-      elNode.removeAttribute(ZERO_STATE_ATTR);
-      elNode.removeAttribute(STRAY_ARROW_ATTR);
-      elNode.removeAttribute(LIBRARY_FLEX_ATTR);
+    const selector = [
+      SCOPE_ATTR, BOOT_ATTR, ROUTE_ATTR, REVEAL_ATTR, SYS_SYNC_ATTR, MORE_SYNC_ATTR,
+      THINKING_SYNC_ATTR, ACCT_SYNC_ATTR, NATIVE_NAV_ATTR, NATIVE_TOOLBAR_ATTR,
+      ZERO_STATE_ATTR, STRAY_ARROW_ATTR, LIBRARY_FLEX_ATTR, RATE_LIMIT_ATTR, RATE_LIMIT_CTA_ATTR
+    ].map((a) => `[${a}]`).join(', ');
+    for (const elNode of document.querySelectorAll(selector)) {
+      for (const attr of [...elNode.attributes]) {
+        if (attr.name.startsWith('data-ais-')) elNode.removeAttribute(attr.name);
+      }
     }
   }
 
@@ -3995,13 +5265,13 @@
     clearTimeout(state.bootTimer);
     state.bootTimer = setTimeout(clearBootMask, 1200);
 
-    loadVazirmatnFont();
+    ensureActiveSlotRegistered();
     injectScopedStyles(document);
     if (document.body) {
       buildTopbarAndPopovers();
       scanSubtree(document.body, true);
       scheduleUiSync();
-      scheduleNewChatDefaults();
+      scheduleNewChatDefaults(220);
       if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
       clearBootMask();
     }
@@ -4010,6 +5280,7 @@
   function deactivateScope() {
     if (!state.active) return;
     closeOpenModelPicker();
+    closeOpenNativeAccountMenu();
     if (state.sysDrawerTa) closeNativeSystemInstructionsDrawer(state.sysDrawerTa);
     closeOpenCdkOverlay();
     if (state.runSettingsOpenedByScript) {
@@ -4020,15 +5291,25 @@
     state.active = false;
     state.sysSyncToken += 1;
     state.moreProbeToken += 1;
+    state.thinkingSyncToken += 1;
+    state.newChatToken += 1;
     clearBootMask();
     clearRevealMode();
+    restoreNativeNavInert();
     clearTimeout(state.newChatTimer);
     state.newChatTimer = null;
     clearTimeout(state.moreProbeTimer);
     state.moreProbeTimer = null;
+    clearTimeout(state.signOutTimer);
+    state.signOutTimer = null;
+    state.signingOut = false;
     state.moreMenuBusy = false;
     state.moreProbeRunning = false;
     state.moreProbeSavingRetries = 0;
+    state.thinkingSyncRunning = false;
+    state.thinkingOptionsModelId = '';
+    state.thinkingOptions = [];
+    state.thinkingNote = '';
     state.probedSaveInfo = null;
     state.lastSavingSawActive = false;
     state.lastTurnCount = 0;
@@ -4045,7 +5326,10 @@
     if (state.syncRafId !== null) cancelAnimationFrame(state.syncRafId);
     state.syncRafId = null;
     state.syncScheduled = false;
-    state.newChatAppliedKey = '';
+    state.newChatToolsAppliedKey = '';
+    state.newChatSysAppliedKey = '';
+    state.newChatAppliedModels.clear();
+    state.lastNewChatModelId = '';
     state.accountCaptureDoneForHref = '';
 
     clearAllAisAttributes();
@@ -4064,14 +5348,19 @@
   function handleRouteChange() {
     state.lastHref = location.href;
     closeOpenModelPicker();
+    closeOpenNativeAccountMenu();
     if (state.sysDrawerTa) closeNativeSystemInstructionsDrawer(state.sysDrawerTa);
     closeOpenCdkOverlay();
     clearTimeout(state.sysSyncDebounceTimer);
     state.sysSyncDebounceTimer = null;
     clearTimeout(state.moreProbeTimer);
     state.moreProbeTimer = null;
+    clearTimeout(state.newChatTimer);
+    state.newChatTimer = null;
     state.sysSyncToken += 1;
     state.moreProbeToken += 1;
+    state.thinkingSyncToken += 1;
+    state.newChatToken += 1;
     state.moreProbeSavingRetries = 0;
     state.probedSaveInfo = null;
     state.lastSavingSawActive = false;
@@ -4080,16 +5369,23 @@
     state.sysDrawerTa = null;
     state.sessionSystemPrompt = null;
     state.sysDraftHref = '';
-    state.newChatAppliedKey = '';
+    state.newChatToolsAppliedKey = '';
+    state.newChatSysAppliedKey = '';
+    state.newChatAppliedModels.clear();
+    state.lastNewChatModelId = '';
+    state.thinkingOptionsModelId = '';
+    state.thinkingOptions = [];
+    state.thinkingNote = '';
     if (state.settingsOpen) toggleSettingsPopover(false);
-    if (state.labelEditorOpen) toggleLabelEditor(false);
+    if (state.accountOpen) toggleAccountPopover(false);
 
     const shouldBeActive = isScopedRoute(location.pathname);
     if (shouldBeActive) {
       if (!state.active) activateScope();
       syncRouteAttribute();
+      ensureActiveSlotRegistered();
       state.accountCaptureDoneForHref = '';
-      if (isNewChatRoute(location.pathname)) scheduleNewChatDefaults();
+      if (isNewChatRoute(location.pathname)) scheduleNewChatDefaults(220);
       scheduleUiSync();
       if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
     } else {
@@ -4170,23 +5466,26 @@
 
     document.addEventListener('click', (e) => {
       if (!state.active || e.target?.nodeType !== 1) return;
-      if (state.moreProbeRunning || state.moreMenuBusy || state.sysSyncRunning) return;
+      if (isAnyProbeBusy()) return;
 
       const thoughtBlock = e.target.closest('model-thoughts, ms-thought-chunk, ms-agent-activity-steps');
       if (thoughtBlock && e.isTrusted) state.userExpandedThoughts.add(thoughtBlock);
 
+      const revealMode = document.documentElement?.getAttribute(REVEAL_ATTR);
       if (
-        document.documentElement?.hasAttribute(REVEAL_ATTR) &&
+        revealMode &&
         !e.target.closest('ms-sliding-right-panel, ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
         !ui.modelBtn?.contains(e.target) &&
-        !ui.thinkingBtn?.contains(e.target)
+        !ui.thinkingFallbackBtn?.contains(e.target) &&
+        !ui.nativeAcctMenuBtn?.contains(e.target)
       ) {
-        if (document.documentElement.getAttribute(REVEAL_ATTR) === 'model') closeOpenModelPicker();
+        if (revealMode === 'model') closeOpenModelPicker();
+        else if (revealMode === 'account') closeOpenNativeAccountMenu();
         else clearRevealMode();
       }
 
       if (
-        document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' &&
+        revealMode === 'model' &&
         e.target.closest('ms-model-carousel-row button.content-button, [data-test-model-alias-line-item-detail], ms-sliding-right-panel button.back-button, ms-sliding-right-panel button[aria-label*="back" i]')
       ) {
         setTimeout(() => {
@@ -4196,11 +5495,20 @@
         }, 140);
       }
 
-      if (state.settingsOpen && !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}`) && !ui.settingsBtn?.contains(e.target)) {
+      if (
+        state.settingsOpen &&
+        !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container`) &&
+        !ui.settingsBtn?.contains(e.target)
+      ) {
         toggleSettingsPopover(false);
       }
-      if (state.labelEditorOpen && !e.target.closest(`#${UI_IDS.LABEL_EDITOR}`) && !ui.editLabelsBtn?.contains(e.target)) {
-        toggleLabelEditor(false);
+
+      if (
+        state.accountOpen &&
+        !e.target.closest(`#${UI_IDS.ACCOUNT_POPOVER}`) &&
+        !ui.acctTrigger?.contains(e.target)
+      ) {
+        toggleAccountPopover(false);
       }
 
       if (e.target.closest('ms-prompt-box button, ms-prompt-input-wrapper button, ms-run-button button')) {
@@ -4221,7 +5529,9 @@
     }, true);
 
     document.addEventListener('change', (e) => {
-      if (state.active && e.target?.tagName === 'SELECT') processElement(e.target, false);
+      if (state.active && e.target?.tagName === 'SELECT' && !e.target.closest(`.${UI_IGNORE_CLASS}`)) {
+        processElement(e.target, false);
+      }
     }, true);
 
     document.addEventListener('input', (e) => {
@@ -4250,12 +5560,17 @@
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         state.lastUserInputTs = performance.now();
       }
-      if (e.key === 'Escape') {
-        if (document.documentElement?.hasAttribute(REVEAL_ATTR) || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
+      if (e.key === 'Escape' && e.isTrusted) {
+        const revealMode = document.documentElement?.getAttribute(REVEAL_ATTR);
+        if (revealMode === 'model' || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
           closeOpenModelPicker();
+        } else if (revealMode === 'account' || hasOpenNativeAccountOverlay()) {
+          closeOpenNativeAccountMenu();
+        } else if (revealMode === 'thinking') {
+          clearRevealMode();
         }
         if (state.settingsOpen) toggleSettingsPopover(false);
-        if (state.labelEditorOpen) toggleLabelEditor(false);
+        if (state.accountOpen) toggleAccountPopover(false);
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey && isPromptTextarea(e.target)) {
@@ -4266,7 +5581,7 @@
 
     window.addEventListener('resize', () => {
       if (state.active) {
-        updateModelAnchorVar();
+        updateAnchorVars();
         requestAnimationFrame(syncAllTurnEditors);
       }
     }, { passive: true });
@@ -4291,7 +5606,7 @@
           buildTopbarAndPopovers();
           scanSubtree(document.body, true);
           scheduleUiSync();
-          scheduleNewChatDefaults();
+          scheduleNewChatDefaults(220);
           if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
           clearBootMask();
         }
