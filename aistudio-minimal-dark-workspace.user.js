@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.4.1
+// @version      1.4.2
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -43,6 +43,7 @@
   const ROUTE_ATTR = 'data-ais-route';
   const REVEAL_ATTR = 'data-ais-reveal';
   const SYS_SYNC_ATTR = 'data-ais-syncing-sys';
+  const MORE_SYNC_ATTR = 'data-ais-probing-more';
   const NATIVE_NAV_ATTR = 'data-ais-native-navbar';
   const NATIVE_TOOLBAR_ATTR = 'data-ais-native-toolbar';
   const ZERO_STATE_ATTR = 'data-ais-zero-state';
@@ -53,6 +54,7 @@
 
   const wordSet = (str) => new Set(str.split(' '));
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const stripGmailSuffix = (str) => (typeof str === 'string' ? str.replace(/@gmail\.com$/i, '').trim() : '');
 
   const SCOPED_ROUTE_RE = /^\/(?:u\/[0-5]\/)?(?:prompts(?:\/.*)?|library(?:\/.*)?)$/i;
   const NEW_CHAT_ROUTE_RE = /^\/(?:u\/[0-5]\/)?prompts\/new_chat(?:\/.*)?$/i;
@@ -135,8 +137,16 @@
     runSettingsOpenedByScript: false,
     revealTimer: null,
     modelRevealOpenedAt: 0,
-    moreMenuTimer: null,
     moreMenuBusy: false,
+    moreProbeRunning: false,
+    moreProbeTimer: null,
+    moreProbeToken: 0,
+    moreProbeSavingRetries: 0,
+    lastMoreProbeTs: 0,
+    lastUserInputTs: 0,
+    lastTurnCount: 0,
+    lastSavingSawActive: false,
+    probedSaveInfo: null,
     accountCaptureDoneForHref: '',
     syncScheduled: false,
     syncRafId: null,
@@ -150,8 +160,8 @@
       toolbarEl: null,
       modelBtn: null,
       saveBtn: null,
+      savingIndicator: null,
       shareBtn: null,
-      rawBtn: null,
       moreBtn: null,
       tokenEl: null,
       sysPromptTa: null,
@@ -362,6 +372,16 @@
       ms-system-instructions,
       ms-system-instructions-panel,
       ms-sliding-right-panel
+    ) {
+      visibility: hidden !important;
+      pointer-events: none !important;
+      opacity: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${MORE_SYNC_ATTR}="1"] :is(
+      .cdk-overlay-container,
+      .cdk-overlay-backdrop,
+      .cdk-overlay-pane
     ) {
       visibility: hidden !important;
       pointer-events: none !important;
@@ -671,6 +691,7 @@
     }
 
     html[${SCOPE_ATTR}="1"] ms-chat-turn:is(:hover, :focus-within) :is(.actions.hover-or-edit, ms-chat-turn-options),
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .chat-turn-container.edit :is(.actions.hover-or-edit, ms-chat-turn-options),
     html[${SCOPE_ATTR}="1"] ms-chat-turn :is(.actions.hover-or-edit, ms-chat-turn-options):has([aria-expanded="true"]) {
       opacity: 1 !important;
       pointer-events: auto !important;
@@ -696,15 +717,30 @@
       overflow: visible !important;
       max-height: none !important;
       height: auto !important;
+      width: 100% !important;
+    }
+    html[${SCOPE_ATTR}="1"] ms-chat-turn .chat-turn-container:has(textarea, [contenteditable="true"]) {
+      flex: 1 1 0% !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
+      height: auto !important;
+      max-height: none !important;
+      min-height: 0 !important;
+      overflow: visible !important;
     }
     html[${SCOPE_ATTR}="1"] ms-chat-turn :is(
-      .chat-turn-container,
       .virtual-scroll-container,
       .turn-content,
+      ms-prompt-chunk,
+      ms-text-chunk,
       ms-autosize-textarea,
       ms-chunk-editor,
       .chunk-editor-main
     ):has(textarea, [contenteditable="true"]) {
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
       height: auto !important;
       max-height: none !important;
       min-height: 0 !important;
@@ -713,6 +749,9 @@
     }
     html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> ms-autosize-textarea),
     html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> textarea) {
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
       max-height: none !important;
       height: auto !important;
       overflow: visible !important;
@@ -723,6 +762,9 @@
       word-break: break-word !important;
     }
     html[${SCOPE_ATTR}="1"] ms-chat-turn textarea {
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
       max-height: none !important;
       overflow-y: hidden !important;
       overflow-x: hidden !important;
@@ -733,6 +775,8 @@
       color: var(--ais-text) !important;
     }
     html[${SCOPE_ATTR}="1"] ms-chat-turn [contenteditable="true"] {
+      width: 100% !important;
+      max-width: 100% !important;
       max-height: none !important;
       height: auto !important;
       overflow: visible !important;
@@ -1268,22 +1312,22 @@
     }
   }
 
-  const isPreWhitespace = (el) => el.nodeType === 1 && getComputedStyle(el).whiteSpace.startsWith('pre');
-  const isCollapsiblePreDiv = (el) => el.tagName === 'DIV' && el.children.length === 1 && el.firstElementChild.tagName === 'SPAN' && isPreWhitespace(el.firstElementChild);
-  const isPreTextHost = (el) => isPreWhitespace(el) || isCollapsiblePreDiv(el);
-  const isActiveElement = (el) => el?.nodeType === 1 && !el.closest(IGNORED_SELECTOR);
+  const isPreWhitespace = (elNode) => elNode.nodeType === 1 && getComputedStyle(elNode).whiteSpace.startsWith('pre');
+  const isCollapsiblePreDiv = (elNode) => elNode.tagName === 'DIV' && elNode.children.length === 1 && elNode.firstElementChild.tagName === 'SPAN' && isPreWhitespace(elNode.firstElementChild);
+  const isPreTextHost = (elNode) => isPreWhitespace(elNode) || isCollapsiblePreDiv(elNode);
+  const isActiveElement = (elNode) => elNode?.nodeType === 1 && !elNode.closest(IGNORED_SELECTOR);
   const isPersianString = (str) => Boolean(str && ARABIC_SCRIPT_RE.test(str) && (PERSIAN_MARKER_RE.test(str) || !ARABIC_ONLY_RE.test(str)));
 
-  function setStyles(el, styles) {
+  function setStyles(elNode, styles) {
     for (const [prop, val] of Object.entries(styles)) {
-      if (val === null) el.style.removeProperty(prop);
-      else if (el.style.getPropertyValue(prop) !== val) el.style.setProperty(prop, val, 'important');
+      if (val === null) elNode.style.removeProperty(prop);
+      else if (elNode.style.getPropertyValue(prop) !== val) elNode.style.setProperty(prop, val, 'important');
     }
   }
 
-  function isIgnoredElement(el) {
-    if (el?.nodeType !== 1 || IGNORED_TAGS.has(el.tagName)) return true;
-    return el.classList.length > 0 && IGNORED_CLASSES.some((c) => el.classList.contains(c));
+  function isIgnoredElement(elNode) {
+    if (elNode?.nodeType !== 1 || IGNORED_TAGS.has(elNode.tagName)) return true;
+    return elNode.classList.length > 0 && IGNORED_CLASSES.some((c) => elNode.classList.contains(c));
   }
 
   function hasPersianText(root) {
@@ -1304,26 +1348,26 @@
     return hasArabic && !hasArabicOnly;
   }
 
-  function applyPersianFont(el, shouldApply) {
-    const hasOverride = el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME);
+  function applyPersianFont(elNode, shouldApply) {
+    const hasOverride = elNode.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME);
     if (!shouldApply) {
-      if (hasOverride) el.style.removeProperty('font-family');
-      if (el.hasAttribute('data-bidi-fa')) el.removeAttribute('data-bidi-fa');
-      trackedFontEls.delete(el);
+      if (hasOverride) elNode.style.removeProperty('font-family');
+      if (elNode.hasAttribute('data-bidi-fa')) elNode.removeAttribute('data-bidi-fa');
+      trackedFontEls.delete(elNode);
       return;
     }
-    trackedFontEls.add(el);
-    if (el.isContentEditable && el.getAttribute('data-bidi-fa') !== '1') el.setAttribute('data-bidi-fa', '1');
+    trackedFontEls.add(elNode);
+    if (elNode.isContentEditable && elNode.getAttribute('data-bidi-fa') !== '1') elNode.setAttribute('data-bidi-fa', '1');
     if (hasOverride) return;
-    const computed = getComputedStyle(el).fontFamily;
+    const computed = getComputedStyle(elNode).fontFamily;
     if (computed?.includes(FONT_FAMILY_NAME)) return;
-    el.style.setProperty('font-family', `'${FONT_FAMILY_NAME}', ${computed?.trim() || 'sans-serif'}`, 'important');
+    elNode.style.setProperty('font-family', `'${FONT_FAMILY_NAME}', ${computed?.trim() || 'sans-serif'}`, 'important');
   }
 
-  function getDirectTextInfo(el) {
+  function getDirectTextInfo(elNode) {
     let hasText = false;
     let hasNewline = false;
-    for (let c = el.firstChild; c; c = c.nextSibling) {
+    for (let c = elNode.firstChild; c; c = c.nextSibling) {
       if (c.nodeType !== 3) continue;
       if (/\S/.test(c.nodeValue)) hasText = true;
       if (c.nodeValue.includes('\n')) hasNewline = true;
@@ -1409,9 +1453,9 @@
     }) ?? resolveDir(dirState);
   }
 
-  function hasMixedLines(el) {
-    const hasBr = el.querySelector('br') !== null;
-    const preWs = el.textContent.includes('\n') && isPreTextHost(el);
+  function hasMixedLines(elNode) {
+    const hasBr = elNode.querySelector('br') !== null;
+    const preWs = elNode.textContent.includes('\n') && isPreTextHost(elNode);
     if (!hasBr && !preWs) return false;
     let dirState = createDirState();
     let hasRtl = false;
@@ -1423,7 +1467,7 @@
       else if (dir === 'ltr') hasLtr = true;
       if (hasRtl && hasLtr) return true;
     };
-    return Boolean(walkTextSegments(el, {
+    return Boolean(walkTextSegments(elNode, {
       checkPreWs: () => preWs,
       descendBlocks: false,
       onText: (text, inCode) => { analyzeText(text, inCode, dirState); },
@@ -1461,13 +1505,13 @@
 
   const lineHasVisibleContent = (seg) => seg.some((n) => n.nodeType === 1 || (n.nodeType === 3 && /\S/.test(n.nodeValue)));
 
-  function splitMixedLines(el, fallbackDir) {
-    if (!el.closest(CHAT_CONTENT_SELECTOR)) return false;
-    if (el.querySelector('[data-bidi-line]')) return true;
-    if (!hasMixedLines(el)) return false;
-    const preWs = isPreWhitespace(el);
+  function splitMixedLines(elNode, fallbackDir) {
+    if (!elNode.closest(CHAT_CONTENT_SELECTOR)) return false;
+    if (elNode.querySelector('[data-bidi-line]')) return true;
+    if (!hasMixedLines(elNode)) return false;
+    const preWs = isPreWhitespace(elNode);
     const lines = [[]];
-    for (const child of [...el.childNodes]) {
+    for (const child of [...elNode.childNodes]) {
       if (child.nodeType !== 8) collectLinesFromNode(child, preWs, lines);
     }
     const firstNonEmpty = lines.findIndex(lineHasVisibleContent);
@@ -1488,24 +1532,24 @@
       lineSpan.setAttribute('dir', lineDir);
       setStyles(
         lineSpan,
-        el.tagName === 'LI' && i === firstNonEmpty
+        elNode.tagName === 'LI' && i === firstNonEmpty
           ? { display: 'inline', 'unicode-bidi': 'normal' }
           : { display: 'block', direction: lineDir, 'text-align': lineDir === 'rtl' ? 'right' : 'left', 'unicode-bidi': 'normal' }
       );
       applyPersianFont(lineSpan, hasPersianText(lineSpan));
       fragment.append(lineSpan);
     }
-    for (const child of [...el.childNodes]) {
+    for (const child of [...elNode.childNodes]) {
       if (child.nodeType !== 8) child.remove();
     }
-    el.append(fragment);
+    elNode.append(fragment);
     return true;
   }
 
-  function unwrapMixedLines(el) {
-    const spans = [...el.querySelectorAll(':scope > span[data-bidi-line="1"]')];
+  function unwrapMixedLines(elNode) {
+    const spans = [...elNode.querySelectorAll(':scope > span[data-bidi-line="1"]')];
     if (!spans.length) return;
-    const preWs = isPreWhitespace(el);
+    const preWs = isPreWhitespace(elNode);
     for (const span of spans) {
       const next = span.nextSibling;
       const frag = document.createDocumentFragment();
@@ -1516,118 +1560,122 @@
     }
   }
 
-  function isIntentionallyCentered(el) {
-    if (el.getAttribute('align') === 'center' || el.classList?.contains('text-center')) return true;
-    if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') return !el.classList?.contains('text-left');
-    return !EXPLICIT_ALIGN_TAGS.has(el.tagName) && getComputedStyle(el).textAlign === 'center';
+  function isIntentionallyCentered(elNode) {
+    if (elNode.getAttribute('align') === 'center' || elNode.classList?.contains('text-center')) return true;
+    if (elNode.tagName === 'BUTTON' || elNode.getAttribute('role') === 'button') return !elNode.classList?.contains('text-left');
+    return !EXPLICIT_ALIGN_TAGS.has(elNode.tagName) && getComputedStyle(elNode).textAlign === 'center';
   }
 
-  function clearPreservedInsets(el) {
-    if (!preservedInsets.has(el)) return;
+  function clearPreservedInsets(elNode) {
+    if (!preservedInsets.has(elNode)) return;
     for (const [propA, propB] of INSET_PAIRS) {
-      el.style.removeProperty(propA);
-      el.style.removeProperty(propB);
+      elNode.style.removeProperty(propA);
+      elNode.style.removeProperty(propB);
     }
-    preservedInsets.delete(el);
+    preservedInsets.delete(elNode);
   }
 
-  function applyRtlPreservingLogicalInsets(el) {
-    const parent = el.parentElement;
+  function applyRtlPreservingLogicalInsets(elNode) {
+    const parent = elNode.parentElement;
     if (!parent || getComputedStyle(parent).direction !== 'ltr') {
-      clearPreservedInsets(el);
-      setStyles(el, { direction: 'rtl' });
+      clearPreservedInsets(elNode);
+      setStyles(elNode, { direction: 'rtl' });
       return;
     }
-    clearPreservedInsets(el);
-    el.style.setProperty('direction', 'ltr', 'important');
-    const before = getComputedStyle(el);
+    clearPreservedInsets(elNode);
+    elNode.style.setProperty('direction', 'ltr', 'important');
+    const before = getComputedStyle(elNode);
     const isPos = before.position === 'absolute' || before.position === 'fixed';
     const measured = INSET_PAIRS.slice(0, isPos ? 3 : 2)
       .map(([pA, pB, cA, cB]) => [pA, pB, cA, cB, before[cA], before[cB]])
       .filter(([, , , , vA, vB]) => vA !== vB);
 
-    el.style.setProperty('direction', 'rtl', 'important');
+    elNode.style.setProperty('direction', 'rtl', 'important');
     if (!measured.length) return;
-    const after = getComputedStyle(el);
+    const after = getComputedStyle(elNode);
     let locked = false;
     for (const [pA, pB, cA, cB, vA, vB] of measured) {
       if (after[cA] === vB && after[cB] === vA) {
-        el.style.setProperty(pA, vA, 'important');
-        el.style.setProperty(pB, vB, 'important');
+        elNode.style.setProperty(pA, vA, 'important');
+        elNode.style.setProperty(pB, vB, 'important');
         locked = true;
       }
     }
-    if (locked) preservedInsets.add(el);
+    if (locked) preservedInsets.add(elNode);
   }
 
-  function applyDirectionStyles(el, targetDir, allowSplit = false) {
+  function applyDirectionStyles(elNode, targetDir, allowSplit = false) {
     if (targetDir === 'rtl' || targetDir === 'ltr') {
-      if (targetDir === 'rtl' && !NO_INSET_PRESERVE_TAGS.has(el.tagName) && !el.closest(CHAT_CONTENT_SELECTOR)) {
-        if (el.style.getPropertyValue('direction') !== 'rtl' || (allowSplit && !preservedInsets.has(el))) {
-          applyRtlPreservingLogicalInsets(el);
+      if (targetDir === 'rtl' && !NO_INSET_PRESERVE_TAGS.has(elNode.tagName) && !elNode.closest(CHAT_CONTENT_SELECTOR)) {
+        if (elNode.style.getPropertyValue('direction') !== 'rtl' || (allowSplit && !preservedInsets.has(elNode))) {
+          applyRtlPreservingLogicalInsets(elNode);
         }
       } else {
-        clearPreservedInsets(el);
-        setStyles(el, { direction: targetDir });
+        clearPreservedInsets(elNode);
+        setStyles(elNode, { direction: targetDir });
       }
-      const tag = el.tagName;
+      const tag = elNode.tagName;
       if (tag === 'CODE') {
-        setStyles(el, { 'unicode-bidi': 'isolate' });
+        setStyles(elNode, { 'unicode-bidi': 'isolate' });
       } else if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) {
-        if (allowSplit && EXPLICIT_ALIGN_TAGS.has(tag) && splitMixedLines(el, targetDir)) {
-          styledByScript.add(el);
-          trackedStyledEls.add(el);
+        if (allowSplit && EXPLICIT_ALIGN_TAGS.has(tag) && splitMixedLines(elNode, targetDir)) {
+          styledByScript.add(elNode);
+          trackedStyledEls.add(elNode);
           return;
         }
-        const hasBreaks = el.querySelector('br') !== null || (el.textContent.includes('\n') && isPreTextHost(el));
-        setStyles(el, { 'unicode-bidi': hasBreaks ? 'plaintext' : 'normal' });
-        if (!isIntentionallyCentered(el)) {
-          const align = hasBreaks && !el.closest(CHAT_CONTENT_SELECTOR) && hasMixedLines(el)
+        const hasBreaks = elNode.querySelector('br') !== null || (elNode.textContent.includes('\n') && isPreTextHost(elNode));
+        setStyles(elNode, { 'unicode-bidi': hasBreaks ? 'plaintext' : 'normal' });
+        if (!isIntentionallyCentered(elNode)) {
+          const align = hasBreaks && !elNode.closest(CHAT_CONTENT_SELECTOR) && hasMixedLines(elNode)
             ? 'start'
             : (targetDir === 'rtl' ? 'right' : 'left');
-          setStyles(el, { 'text-align': align });
+          setStyles(elNode, { 'text-align': align });
         }
       }
-      styledByScript.add(el);
-      trackedStyledEls.add(el);
-    } else if (styledByScript.has(el)) {
-      clearPreservedInsets(el);
-      setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
-      styledByScript.delete(el);
-      trackedStyledEls.delete(el);
+      styledByScript.add(elNode);
+      trackedStyledEls.add(elNode);
+    } else if (styledByScript.has(elNode)) {
+      clearPreservedInsets(elNode);
+      setStyles(elNode, { direction: null, 'text-align': null, 'unicode-bidi': null });
+      styledByScript.delete(elNode);
+      trackedStyledEls.delete(elNode);
     }
   }
 
-  function safeSetDir(el, targetDir, applyInlineStyles = true, allowSplit = false) {
-    if (!origDirMap.has(el)) {
-      origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
+  function safeSetDir(elNode, targetDir, applyInlineStyles = true, allowSplit = false) {
+    if (!origDirMap.has(elNode)) {
+      origDirMap.set(elNode, elNode.hasAttribute('dir') ? elNode.getAttribute('dir') : null);
     }
-    const current = el.getAttribute('dir');
+    const current = elNode.getAttribute('dir');
     if (targetDir === null) {
-      if (current === 'rtl' || current === 'auto') el.removeAttribute('dir');
-      if (applyInlineStyles) applyDirectionStyles(el, null, false);
-      trackedStyledEls.add(el);
+      if (current === 'rtl' || current === 'auto') elNode.removeAttribute('dir');
+      if (applyInlineStyles) applyDirectionStyles(elNode, null, false);
+      trackedStyledEls.add(elNode);
       return;
     }
     if (current !== targetDir) {
       const now = performance.now();
-      const record = flipTracker.get(el);
+      const record = flipTracker.get(elNode);
       if (record && now - record.ts < 500) {
         if (record.count >= 12) return;
         record.count += 1;
       } else {
-        flipTracker.set(el, { count: 1, ts: now });
+        flipTracker.set(elNode, { count: 1, ts: now });
       }
-      el.setAttribute('dir', targetDir);
+      elNode.setAttribute('dir', targetDir);
     }
-    trackedStyledEls.add(el);
-    if (applyInlineStyles) applyDirectionStyles(el, targetDir, allowSplit);
+    trackedStyledEls.add(elNode);
+    if (applyInlineStyles) applyDirectionStyles(elNode, targetDir, allowSplit);
   }
 
-  const isTurnEditorTextarea = (el) => el?.tagName === 'TEXTAREA' && el.closest('ms-chat-turn') && !el.closest(PROMPT_COMPOSER_SELECTOR);
+  const isTurnEditorTextarea = (elNode) => elNode?.tagName === 'TEXTAREA' && elNode.closest('ms-chat-turn') && !elNode.closest(PROMPT_COMPOSER_SELECTOR);
 
   function syncTurnEditorTextarea(ta) {
     if (!state.active || !isTurnEditorTextarea(ta) || !ta.isConnected) return;
+    if (ta.clientWidth === 0) {
+      requestAnimationFrame(() => syncTurnEditorTextarea(ta));
+      return;
+    }
     if (!origEditorStyles.has(ta)) {
       origEditorStyles.set(ta, {
         height: ta.style.getPropertyValue('height'),
@@ -1668,67 +1716,67 @@
     }
   }
 
-  function processElement(el, allowSplit = false) {
+  function processElement(elNode, allowSplit = false) {
     if (!state.active) return;
-    if (el?.nodeType !== 1 || !el.isConnected || el.hasAttribute('data-bidi-line')) return;
-    if (isIgnoredElement(el) || !isActiveElement(el)) return;
+    if (elNode?.nodeType !== 1 || !elNode.isConnected || elNode.hasAttribute('data-bidi-line')) return;
+    if (isIgnoredElement(elNode) || !isActiveElement(elNode)) return;
 
-    const tag = el.tagName;
-    if (el.isContentEditable) {
-      if (!el.parentElement?.isContentEditable) {
-        safeSetDir(el, 'auto', false);
-        applyPersianFont(el, hasPersianText(el));
+    const tag = elNode.tagName;
+    if (elNode.isContentEditable) {
+      if (!elNode.parentElement?.isContentEditable) {
+        safeSetDir(elNode, 'auto', false);
+        applyPersianFont(elNode, hasPersianText(elNode));
       }
       return;
     }
     if (tag === 'TEXTAREA' || tag === 'INPUT') {
-      if (tag === 'TEXTAREA' || !NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase())) {
-        safeSetDir(el, 'auto', false);
-        applyPersianFont(el, isPersianString(el.value));
-        if (tag === 'TEXTAREA') syncTurnEditorTextarea(el);
+      if (tag === 'TEXTAREA' || !NON_TEXT_INPUT_TYPES.has((elNode.getAttribute('type') || 'text').toLowerCase())) {
+        safeSetDir(elNode, 'auto', false);
+        applyPersianFont(elNode, isPersianString(elNode.value));
+        if (tag === 'TEXTAREA') syncTurnEditorTextarea(elNode);
       }
       return;
     }
     if (tag === 'PRE') {
-      if (!origDirMap.has(el)) origDirMap.set(el, el.hasAttribute('dir') ? el.getAttribute('dir') : null);
-      if (el.hasAttribute('dir')) el.removeAttribute('dir');
-      trackedStyledEls.add(el);
-      const persian = hasPersianText(el);
-      applyPersianFont(el, persian);
-      const codeEl = el.querySelector('code');
+      if (!origDirMap.has(elNode)) origDirMap.set(elNode, elNode.hasAttribute('dir') ? elNode.getAttribute('dir') : null);
+      if (elNode.hasAttribute('dir')) elNode.removeAttribute('dir');
+      trackedStyledEls.add(elNode);
+      const persian = hasPersianText(elNode);
+      applyPersianFont(elNode, persian);
+      const codeEl = elNode.querySelector('code');
       if (codeEl) applyPersianFont(codeEl, persian);
       return;
     }
-    if (el.closest('pre')) return;
+    if (elNode.closest('pre')) return;
     if (tag === 'CODE' || tag === 'SELECT') {
-      const ref = tag === 'SELECT' ? (el.selectedOptions?.[0] || el) : el;
-      safeSetDir(el, getFirstStrongDirection(ref), true);
-      applyPersianFont(el, hasPersianText(ref));
+      const ref = tag === 'SELECT' ? (elNode.selectedOptions?.[0] || elNode) : elNode;
+      safeSetDir(elNode, getFirstStrongDirection(ref), true);
+      applyPersianFont(elNode, hasPersianText(ref));
       return;
     }
 
-    const role = el.getAttribute('role');
+    const role = elNode.getAttribute('role');
     if (STRUCTURAL_TEXT_TAGS.has(tag) || (role && TARGET_ROLES.has(role))) {
-      const isWrapper = WRAPPER_SKIP_TAGS.has(tag) || (!STRUCTURAL_TEXT_TAGS.has(tag) && !el.closest(CHAT_CONTENT_SELECTOR));
-      if (isWrapper && !getDirectTextInfo(el).hasText && el.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
-        if (styledByScript.has(el)) safeSetDir(el, null, true);
+      const isWrapper = WRAPPER_SKIP_TAGS.has(tag) || (!STRUCTURAL_TEXT_TAGS.has(tag) && !elNode.closest(CHAT_CONTENT_SELECTOR));
+      if (isWrapper && !getDirectTextInfo(elNode).hasText && elNode.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
+        if (styledByScript.has(elNode)) safeSetDir(elNode, null, true);
         return;
       }
-      safeSetDir(el, getFirstStrongDirection(el), true, allowSplit);
-      if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) applyPersianFont(el, hasPersianText(el));
+      safeSetDir(elNode, getFirstStrongDirection(elNode), true, allowSplit);
+      if (!SKIP_INLINE_ALIGN_TAGS.has(tag)) applyPersianFont(elNode, hasPersianText(elNode));
       return;
     }
     if (CONTAINER_TAGS.has(tag)) {
-      const info = getDirectTextInfo(el);
+      const info = getDirectTextInfo(elNode);
       if (tag === 'SPAN') {
-        if (el.parentElement && PROSE_FLOW_TAGS.has(el.parentElement.tagName)) return;
+        if (elNode.parentElement && PROSE_FLOW_TAGS.has(elNode.parentElement.tagName)) return;
         if (!info.hasText) return;
-      } else if (!info.hasText && el.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
+      } else if (!info.hasText && elNode.querySelector(BLOCK_DESCENDANT_SELECTOR)) {
         return;
       }
-      if (tag === 'DIV' && info.hasNewline) safeSetDir(el, 'auto', false);
-      else safeSetDir(el, getFirstStrongDirection(el), true, allowSplit);
-      applyPersianFont(el, hasPersianText(el));
+      if (tag === 'DIV' && info.hasNewline) safeSetDir(elNode, 'auto', false);
+      else safeSetDir(elNode, getFirstStrongDirection(elNode), true, allowSplit);
+      applyPersianFont(elNode, hasPersianText(elNode));
     }
   }
 
@@ -1759,36 +1807,36 @@
       try { document.fonts.delete(fontLoadedFace); } catch {}
     }
 
-    for (const el of [...trackedStyledEls]) {
-      if (!el?.isConnected) {
-        trackedStyledEls.delete(el);
+    for (const elNode of [...trackedStyledEls]) {
+      if (!elNode?.isConnected) {
+        trackedStyledEls.delete(elNode);
         continue;
       }
-      unwrapMixedLines(el);
-      clearPreservedInsets(el);
-      if (styledByScript.has(el)) {
-        setStyles(el, { direction: null, 'text-align': null, 'unicode-bidi': null });
-        styledByScript.delete(el);
+      unwrapMixedLines(elNode);
+      clearPreservedInsets(elNode);
+      if (styledByScript.has(elNode)) {
+        setStyles(elNode, { direction: null, 'text-align': null, 'unicode-bidi': null });
+        styledByScript.delete(elNode);
       }
-      if (origDirMap.has(el)) {
-        const orig = origDirMap.get(el);
-        if (orig === null) el.removeAttribute('dir');
-        else el.setAttribute('dir', orig);
-        origDirMap.delete(el);
+      if (origDirMap.has(elNode)) {
+        const orig = origDirMap.get(elNode);
+        if (orig === null) elNode.removeAttribute('dir');
+        else elNode.setAttribute('dir', orig);
+        origDirMap.delete(elNode);
       }
-      trackedStyledEls.delete(el);
+      trackedStyledEls.delete(elNode);
     }
 
-    for (const el of [...trackedFontEls]) {
-      if (el?.isConnected) {
-        if (el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME)) {
-          el.style.removeProperty('font-family');
+    for (const elNode of [...trackedFontEls]) {
+      if (elNode?.isConnected) {
+        if (elNode.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME)) {
+          elNode.style.removeProperty('font-family');
         }
-        el.removeAttribute('data-bidi-fa');
+        elNode.removeAttribute('data-bidi-fa');
       }
-      trackedFontEls.delete(el);
+      trackedFontEls.delete(elNode);
     }
-    for (const el of document.querySelectorAll('[data-bidi-fa]')) el.removeAttribute('data-bidi-fa');
+    for (const elNode of document.querySelectorAll('[data-bidi-fa]')) elNode.removeAttribute('data-bidi-fa');
     dirtyElements.clear();
     pendingSettleNodes.clear();
     pendingSettleFullScan = false;
@@ -1801,9 +1849,9 @@
     settleTimer = null;
   }
 
-  function queueWithAncestors(el) {
+  function queueWithAncestors(elNode) {
     if (!state.active) return;
-    for (let curr = el, depth = 0; curr?.nodeType === 1 && depth < 10; curr = curr.parentElement, depth++) {
+    for (let curr = elNode, depth = 0; curr?.nodeType === 1 && depth < 10; curr = curr.parentElement, depth++) {
       if (curr.tagName === 'BODY' || curr.tagName === 'HTML') break;
       dirtyElements.add(curr);
     }
@@ -1845,28 +1893,28 @@
       }
       const batch = [...dirtyElements];
       dirtyElements.clear();
-      for (const el of batch) processElement(el, false);
+      for (const elNode of batch) processElement(elNode, false);
     };
     if (document.hidden) flushTimerId = setTimeout(flush, 50);
     else flushRafId = requestAnimationFrame(flush);
   }
 
-  function getLabel(el) {
-    if (!el) return '';
+  function getLabel(elNode) {
+    if (!elNode) return '';
     return [
-      el.getAttribute('aria-label') || '',
-      el.getAttribute('title') || '',
-      el.getAttribute('mattooltip') || '',
-      el.getAttribute('iconname') || '',
-      el.getAttribute('data-test-id') || '',
-      el.textContent || ''
+      elNode.getAttribute('aria-label') || '',
+      elNode.getAttribute('title') || '',
+      elNode.getAttribute('mattooltip') || '',
+      elNode.getAttribute('iconname') || '',
+      elNode.getAttribute('data-test-id') || '',
+      elNode.textContent || ''
     ].join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
-  function getNonIconText(el) {
-    if (!el) return '';
+  function getNonIconText(elNode) {
+    if (!elNode) return '';
     const chunks = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+    const walker = document.createTreeWalker(elNode, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
         const p = node.parentElement;
@@ -1908,35 +1956,35 @@
     return (filtered.length ? filtered[0] : chunks[0]).replace(/\s+/g, ' ').trim();
   }
 
-  function isElementUsable(el) {
-    if (!el || !el.isConnected) return false;
-    return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  function isElementUsable(elNode) {
+    if (!elNode || !elNode.isConnected) return false;
+    return !elNode.disabled && elNode.getAttribute('aria-disabled') !== 'true';
   }
 
-  function isExcludedNativeShellCandidate(el) {
-    if (!el || el.nodeType !== 1) return true;
-    return Boolean(el.closest(
+  function isExcludedNativeShellCandidate(elNode) {
+    if (!elNode || elNode.nodeType !== 1) return true;
+    return Boolean(elNode.closest(
       `#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper, ms-library, ms-library-table, .cdk-overlay-container, ms-run-settings, ms-prompt-run-settings, ms-right-side-panel`
     ));
   }
 
-  function setNativeInputValue(el, value) {
-    if (!el) return false;
-    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  function setNativeInputValue(elNode, value) {
+    if (!elNode) return false;
+    const proto = elNode.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     try {
       const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && typeof desc.set === 'function') desc.set.call(el, value);
-      else el.value = value;
+      if (desc && typeof desc.set === 'function') desc.set.call(elNode, value);
+      else elNode.value = value;
     } catch {
-      el.value = value;
+      elNode.value = value;
     }
     try {
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value }));
+      elNode.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value }));
     } catch {
-      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      elNode.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     }
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    elNode.dispatchEvent(new Event('change', { bubbles: true }));
+    elNode.dispatchEvent(new Event('blur', { bubbles: true }));
     return true;
   }
 
@@ -1952,12 +2000,12 @@
     return false;
   }
 
-  function normalizeSwitchControl(el) {
-    if (!el) return null;
-    if (el.matches('button[role="switch"], input[type="checkbox"]')) return el;
-    const inner = el.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]');
+  function normalizeSwitchControl(elNode) {
+    if (!elNode) return null;
+    if (elNode.matches('button[role="switch"], input[type="checkbox"]')) return elNode;
+    const inner = elNode.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]');
     if (inner) return inner;
-    const item = el.closest('.settings-item, mat-list-item, .setting-row, div, section');
+    const item = elNode.closest('.settings-item, mat-list-item, .setting-row, div, section');
     return item ? item.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]') : null;
   }
 
@@ -2310,7 +2358,7 @@
       active &&
       active !== document.body &&
       typeof active.closest === 'function' &&
-      active.closest('ms-system-instructions-panel, ms-system-instructions, ms-sliding-right-panel, ms-right-side-panel, .cdk-overlay-container')
+      active.closest(`ms-system-instructions-panel, ms-system-instructions, ms-sliding-right-panel, ms-right-side-panel, ms-playground-toolbar, [${NATIVE_TOOLBAR_ATTR}="1"], .cdk-overlay-container`)
     ) {
       try { active.blur(); } catch {}
     }
@@ -2479,7 +2527,9 @@
     clearTimeout(state.sysSyncDebounceTimer);
     state.sysSyncDebounceTimer = setTimeout(() => {
       state.sysSyncDebounceTimer = null;
-      if (state.active) syncSystemPromptToNative(text);
+      if (state.active) {
+        syncSystemPromptToNative(text).then(() => scheduleMoreSaveProbe(600));
+      }
     }, 450);
   }
 
@@ -2512,17 +2562,25 @@
       addBtns(extraBar);
     }
 
-    refs.saveBtn = candidateBtns.find((b) => {
-      const lbl = getLabel(b);
-      return /\bsave\b/.test(lbl) && !lbl.includes('save as default') && !lbl.includes('saved in');
-    }) || null;
+    refs.saveBtn =
+      candidateBtns.find((b) => b.matches('button[data-test-manual-save], button.save-button, button[aria-label="Save prompt"]')) ||
+      candidateBtns.find((b) => Boolean(b.closest('.save-button'))) ||
+      candidateBtns.find((b) => {
+        const lbl = getLabel(b);
+        if (/\b(?:make\s+a\s+copy|copy|save\s+as\s+default|saved\s+in)\b/i.test(lbl)) return false;
+        return /\b(?:save(?:\s+prompt|\s+changes|\s+to\s+drive)?|saving(?:\s+to\s+drive)?|saved(?:\s+to\s+drive)?)\b/i.test(lbl);
+      }) ||
+      null;
+
+    refs.savingIndicator =
+      [...document.querySelectorAll(
+        'ms-playground-toolbar .toolbar-saving-indicator, ms-toolbar .toolbar-saving-indicator, ' +
+        'ms-playground-toolbar ms-drive-save-indicator, ms-toolbar ms-drive-save-indicator, ' +
+        'ms-header ms-drive-save-indicator'
+      )].find((elNode) => (!navbar || !navbar.contains(elNode)) && !elNode.closest('.save-button')) ||
+      null;
 
     refs.shareBtn = candidateBtns.find((b) => /\b(share|ios_share)\b/.test(getLabel(b))) || null;
-
-    refs.rawBtn =
-      document.querySelector('button[data-test-raw-mode]') ||
-      candidateBtns.find((b) => /\braw\s*mode\b/.test(getLabel(b))) ||
-      null;
 
     refs.moreBtn =
       candidateBtns.find((b) => {
@@ -2821,7 +2879,7 @@
   function getSlotDisplayLabel(slot) {
     const entry = state.accounts[String(slot)];
     if (entry?.custom?.trim()) return entry.custom.trim();
-    if (entry?.captured?.trim()) return entry.captured.trim();
+    if (entry?.captured?.trim()) return stripGmailSuffix(entry.captured) || entry.captured.trim();
     return `Account ${slot + 1}`;
   }
 
@@ -2949,6 +3007,365 @@
     state.newChatTimer = setTimeout(attemptApply, 200);
   }
 
+  function inspectSaveElement(elNode) {
+    if (!elNode || !elNode.isConnected) return null;
+    const aria = (elNode.getAttribute('aria-label') || '').trim();
+    const tooltip = (elNode.getAttribute('mattooltip') || elNode.getAttribute('title') || '').trim();
+    const nonIcon = getNonIconText(elNode);
+    const rawText = (elNode.textContent || '').replace(/\s+/g, ' ').trim();
+    const combined = `${aria} ${tooltip} ${nonIcon} ${rawText}`.replace(/\s+/g, ' ').trim();
+    const lower = combined.toLowerCase();
+    const indicator = elNode.matches('ms-drive-save-indicator')
+      ? elNode
+      : elNode.querySelector('ms-drive-save-indicator, .drive-save-indicator');
+    const isRotating = Boolean(
+      elNode.querySelector('.indicator.rotate, .rotate, mat-spinner, mat-progress-spinner, [role="progressbar"]') ||
+      indicator?.querySelector('.indicator.rotate, .rotate')
+    );
+    const hasCheck = Boolean(
+      elNode.querySelector('.check, .indicator.check') ||
+      indicator?.querySelector('.check') ||
+      /\b(?:check|check_circle|cloud_done|task_alt)\b/i.test(rawText)
+    );
+    const usable = isElementUsable(elNode);
+
+    let status = 'unsaved';
+    if (isRotating || /\bsaving\b/.test(lower)) {
+      status = 'saving';
+    } else if (hasCheck || /\bsaved\b/.test(lower) || !usable) {
+      status = 'saved';
+    }
+
+    const titleText = aria || tooltip || nonIcon || '';
+    return { status, usable, titleText, el: elNode };
+  }
+
+  function findMenuSaveItem() {
+    const container = document.querySelector('.cdk-overlay-container');
+    if (!container) return null;
+    const direct = container.querySelector('button[data-test-manual-save], button.save-button, .save-button button, button[aria-label="Save prompt"]');
+    if (direct) return direct;
+    const items = [...container.querySelectorAll('button.mat-mdc-menu-item, [role="menuitem"]')];
+    return items.find((b) => {
+      const nonIcon = getNonIconText(b).trim();
+      const lbl = getLabel(b);
+      if (/\b(?:make\s+a\s+copy|copy|save\s+as\s+default|saved\s+in)\b/i.test(`${nonIcon} ${lbl}`)) return false;
+      return /^(?:save(?:\s+prompt|\s+changes|\s+to\s+drive)?|saving(?:\s+to\s+drive)?|saved(?:\s+to\s+drive)?)$/i.test(nonIcon) ||
+        /\b(?:save\s+prompt|saving\s+to\s+drive|saved\s+to\s+drive)\b/i.test(lbl);
+    }) || null;
+  }
+
+  function resolveSaveUiState() {
+    const refs = state.nativeRefs;
+    const hasTurns = Boolean(document.querySelector('ms-chat-turn'));
+    const shareEnabled = isElementUsable(refs.shareBtn);
+    const isEmptyNewChat = isNewChatRoute() && !hasTurns && !shareEnabled;
+
+    if (refs.savingIndicator?.isConnected) {
+      const indInfo = inspectSaveElement(refs.savingIndicator);
+      if (indInfo?.status === 'saving') {
+        state.lastSavingSawActive = true;
+        return {
+          status: 'saving',
+          text: 'Saving...',
+          disabled: true,
+          active: false,
+          title: indInfo.titleText || 'Saving to Google Drive...'
+        };
+      }
+      if (indInfo?.status === 'saved' && !refs.saveBtn?.isConnected) {
+        if (isEmptyNewChat) {
+          return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Nothing to save yet' };
+        }
+        return {
+          status: 'saved',
+          text: 'Saved',
+          disabled: true,
+          active: false,
+          title: indInfo.titleText || 'Saved to Google Drive'
+        };
+      }
+    } else if (state.lastSavingSawActive) {
+      state.lastSavingSawActive = false;
+      scheduleMoreSaveProbe(300, true);
+    }
+
+    if (refs.saveBtn?.isConnected) {
+      const btnInfo = inspectSaveElement(refs.saveBtn);
+      if (btnInfo) {
+        if (btnInfo.status === 'saving') {
+          return {
+            status: 'saving',
+            text: 'Saving...',
+            disabled: true,
+            active: false,
+            title: btnInfo.titleText || 'Saving to Google Drive...'
+          };
+        }
+        if (btnInfo.status === 'unsaved' && btnInfo.usable) {
+          return {
+            status: 'unsaved',
+            text: 'Save',
+            disabled: false,
+            active: true,
+            title: btnInfo.titleText || 'Save prompt (unsaved changes)'
+          };
+        }
+        if (isEmptyNewChat) {
+          return {
+            status: 'empty',
+            text: 'Save',
+            disabled: true,
+            active: false,
+            title: btnInfo.titleText || 'Nothing to save yet'
+          };
+        }
+        return {
+          status: 'saved',
+          text: 'Saved',
+          disabled: true,
+          active: false,
+          title: btnInfo.titleText || 'Saved to Google Drive'
+        };
+      }
+    }
+
+    const probed = state.probedSaveInfo;
+    if (probed && probed.href === location.href) {
+      if (probed.status === 'saving') {
+        return {
+          status: 'saving',
+          text: 'Saving...',
+          disabled: true,
+          active: false,
+          title: probed.titleText || 'Saving to Google Drive...'
+        };
+      }
+      if (probed.status === 'unsaved' && probed.usable) {
+        return {
+          status: 'unsaved',
+          text: 'Save',
+          disabled: false,
+          active: true,
+          title: probed.titleText || 'Save prompt (unsaved changes)'
+        };
+      }
+      if (probed.status === 'saved') {
+        if (isEmptyNewChat) {
+          return {
+            status: 'empty',
+            text: 'Save',
+            disabled: true,
+            active: false,
+            title: probed.titleText || 'Nothing to save yet'
+          };
+        }
+        return {
+          status: 'saved',
+          text: 'Saved',
+          disabled: true,
+          active: false,
+          title: probed.titleText || 'Saved to Google Drive'
+        };
+      }
+    }
+
+    if (isEmptyNewChat) {
+      return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Nothing to save yet' };
+    }
+    if (hasTurns || shareEnabled) {
+      return { status: 'saved', text: 'Saved', disabled: true, active: false, title: 'Saved' };
+    }
+    return { status: 'empty', text: 'Save', disabled: true, active: false, title: 'Save prompt' };
+  }
+
+  function scheduleMoreSaveProbe(delay = 700, force = false) {
+    if (!state.active || isLibraryRoute()) return;
+    clearTimeout(state.moreProbeTimer);
+    state.moreProbeTimer = setTimeout(() => {
+      state.moreProbeTimer = null;
+      probeSaveStateFromMoreMenuSilently(force);
+    }, delay);
+  }
+
+  async function probeSaveStateFromMoreMenuSilently(force = false) {
+    if (!state.active || isLibraryRoute() || state.moreProbeRunning || state.moreMenuBusy || state.sysSyncRunning) return;
+    if (document.documentElement?.hasAttribute(REVEAL_ATTR) || state.settingsOpen || state.labelEditorOpen || hasOpenCdkOverlay()) return;
+
+    findToolbarOrMenuControls();
+    const refs = state.nativeRefs;
+    if (refs.saveBtn?.isConnected || refs.savingIndicator?.isConnected) return;
+    if (!refs.moreBtn || !isElementUsable(refs.moreBtn)) return;
+
+    const now = performance.now();
+    if (!force && now - state.lastMoreProbeTs < 1800) return;
+    if (!force && now - state.lastUserInputTs < 650) {
+      scheduleMoreSaveProbe(700, false);
+      return;
+    }
+
+    state.moreProbeRunning = true;
+    state.lastMoreProbeTs = now;
+    const token = ++state.moreProbeToken;
+    const targetHref = location.href;
+    const prevFocus = document.activeElement;
+
+    try {
+      document.documentElement?.setAttribute(MORE_SYNC_ATTR, '1');
+      refs.moreBtn.click();
+      restoreFocusIfLost(prevFocus);
+
+      let saveItem = null;
+      let menuSeen = false;
+      for (let i = 0; i < 10; i++) {
+        await sleep(35);
+        if (!state.active || location.href !== targetHref || token !== state.moreProbeToken) return;
+        restoreFocusIfLost(prevFocus);
+        saveItem = findMenuSaveItem();
+        if (saveItem) break;
+        if (document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]')) {
+          menuSeen = true;
+          if (i >= 3) break;
+        }
+      }
+
+      if (!state.active || location.href !== targetHref || token !== state.moreProbeToken) return;
+
+      if (saveItem) {
+        const info = inspectSaveElement(saveItem);
+        state.probedSaveInfo = info
+          ? {
+              status: info.status,
+              usable: info.usable,
+              titleText: info.titleText,
+              href: targetHref,
+              ts: performance.now()
+            }
+          : null;
+      } else if (menuSeen) {
+        state.probedSaveInfo = {
+          status: 'none',
+          usable: false,
+          titleText: '',
+          href: targetHref,
+          ts: performance.now()
+        };
+      }
+    } finally {
+      const hasDialog = Boolean(document.querySelector('.cdk-overlay-container mat-dialog-container, .cdk-overlay-container [role="dialog"]'));
+      if (!hasDialog) closeOpenCdkOverlay();
+      await sleep(45);
+      document.documentElement?.removeAttribute(MORE_SYNC_ATTR);
+      restoreFocusIfLost(prevFocus);
+      requestAnimationFrame(() => restoreFocusIfLost(prevFocus));
+      state.moreProbeRunning = false;
+      syncTopbarAndPopover();
+
+      if (state.active && location.href === targetHref && state.probedSaveInfo?.status === 'saving') {
+        if (state.moreProbeSavingRetries < 8) {
+          state.moreProbeSavingRetries += 1;
+          scheduleMoreSaveProbe(650, true);
+        }
+      } else {
+        state.moreProbeSavingRetries = 0;
+      }
+    }
+  }
+
+  async function triggerSaveAction() {
+    if (!state.active || isLibraryRoute() || state.moreMenuBusy || state.moreProbeRunning) return;
+    findToolbarOrMenuControls();
+    const refs = state.nativeRefs;
+
+    if (refs.saveBtn && isElementUsable(refs.saveBtn)) {
+      const info = inspectSaveElement(refs.saveBtn);
+      if (info && info.status === 'unsaved') {
+        refs.saveBtn.click();
+        state.probedSaveInfo = {
+          status: 'saving',
+          usable: false,
+          titleText: 'Saving to Google Drive...',
+          href: location.href,
+          ts: performance.now()
+        };
+        syncTopbarAndPopover();
+        setTimeout(syncTopbarAndPopover, 150);
+        setTimeout(() => scheduleMoreSaveProbe(250, true), 450);
+      }
+      return;
+    }
+
+    if (!refs.moreBtn || !isElementUsable(refs.moreBtn)) return;
+    state.moreMenuBusy = true;
+    const token = ++state.moreProbeToken;
+    const targetHref = location.href;
+    const prevFocus = document.activeElement;
+    let clickedSave = false;
+
+    try {
+      document.documentElement?.setAttribute(MORE_SYNC_ATTR, '1');
+      refs.moreBtn.click();
+      restoreFocusIfLost(prevFocus);
+
+      let saveItem = null;
+      for (let i = 0; i < 12; i++) {
+        await sleep(35);
+        if (!state.active || location.href !== targetHref || token !== state.moreProbeToken) return;
+        restoreFocusIfLost(prevFocus);
+        saveItem = findMenuSaveItem();
+        if (saveItem) break;
+        if (document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]') && i >= 3) {
+          saveItem = findMenuSaveItem();
+          if (saveItem) break;
+        }
+      }
+
+      if (!state.active || location.href !== targetHref || token !== state.moreProbeToken) return;
+
+      if (saveItem) {
+        const info = inspectSaveElement(saveItem);
+        if (info && info.status === 'unsaved' && info.usable) {
+          saveItem.click();
+          clickedSave = true;
+          state.moreProbeSavingRetries = 0;
+          state.probedSaveInfo = {
+            status: 'saving',
+            usable: false,
+            titleText: 'Saving to Google Drive...',
+            href: targetHref,
+            ts: performance.now()
+          };
+          await sleep(70);
+        } else if (info) {
+          state.probedSaveInfo = {
+            status: info.status,
+            usable: info.usable,
+            titleText: info.titleText,
+            href: targetHref,
+            ts: performance.now()
+          };
+        }
+      }
+    } finally {
+      const hasDialog = Boolean(document.querySelector('.cdk-overlay-container mat-dialog-container, .cdk-overlay-container [role="dialog"]'));
+      if (!hasDialog) {
+        const hasMenu = Boolean(document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]'));
+        if (hasMenu) closeOpenCdkOverlay();
+      }
+      await sleep(45);
+      document.documentElement?.removeAttribute(MORE_SYNC_ATTR);
+      if (!hasDialog) {
+        restoreFocusIfLost(prevFocus);
+        requestAnimationFrame(() => restoreFocusIfLost(prevFocus));
+      }
+      state.moreMenuBusy = false;
+      syncTopbarAndPopover();
+      if (clickedSave && !hasDialog) {
+        scheduleMoreSaveProbe(500, true);
+      }
+    }
+  }
+
   const ui = {
     topbar: null,
     newChatBtn: null,
@@ -2957,7 +3374,6 @@
     settingsBtn: null,
     saveBtn: null,
     shareBtn: null,
-    rawBtn: null,
     tokenPill: null,
     keepChatBtn: null,
     editLabelsBtn: null,
@@ -3002,67 +3418,6 @@
     });
     if (nativeLink) nativeLink.click();
     else location.assign(fullPath);
-  }
-
-  function triggerMoreMenuItem(matchRe, labelFallbackRe) {
-    if (!state.nativeRefs.moreBtn || state.moreMenuBusy) return;
-    state.moreMenuBusy = true;
-    state.nativeRefs.moreBtn.click();
-
-    let attempts = 0;
-    const pollMenu = () => {
-      state.moreMenuTimer = null;
-      if (!state.active) {
-        state.moreMenuBusy = false;
-        return;
-      }
-      const menuItems = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')];
-      const targetItem =
-        menuItems.find((b) => matchRe.test(getNonIconText(b))) ||
-        menuItems.find((b) => (labelFallbackRe || matchRe).test(getLabel(b)));
-      if (targetItem) {
-        targetItem.click();
-        state.moreMenuBusy = false;
-        setTimeout(syncTopbarAndPopover, 120);
-        return;
-      }
-      attempts += 1;
-      if (attempts < 6) {
-        state.moreMenuTimer = setTimeout(pollMenu, 50);
-        return;
-      }
-      const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
-      if (backdrop) backdrop.click();
-      else dispatchEscape();
-      state.moreMenuBusy = false;
-      setTimeout(syncTopbarAndPopover, 120);
-    };
-    state.moreMenuTimer = setTimeout(pollMenu, 60);
-  }
-
-  function toggleRawMode() {
-    findToolbarOrMenuControls();
-    if (state.nativeRefs.rawBtn && isElementUsable(state.nativeRefs.rawBtn)) {
-      state.nativeRefs.rawBtn.click();
-      setTimeout(syncTopbarAndPopover, 120);
-      return;
-    }
-    triggerMoreMenuItem(/\braw\s*mode\b/i);
-  }
-
-  function triggerSaveAction() {
-    findToolbarOrMenuControls();
-    if (state.nativeRefs.saveBtn && isElementUsable(state.nativeRefs.saveBtn)) {
-      state.nativeRefs.saveBtn.click();
-      setTimeout(syncTopbarAndPopover, 120);
-      return;
-    }
-    if (state.nativeRefs.moreBtn && isElementUsable(state.nativeRefs.moreBtn)) {
-      triggerMoreMenuItem(
-        /^(?:save(?:\s+prompt|\s+changes)?|make\s+a\s+copy)$/i,
-        /\b(?:save\s+prompt|save\s+changes|make\s+a\s+copy)\b/i
-      );
-    }
   }
 
   function toggleSettingsPopover(force) {
@@ -3146,7 +3501,7 @@
       const lbl = el('div', 'ais-label', `Slot ${slot} ${entry.captured ? `(${entry.captured})` : ''}`);
       const inp = el('input', 'ais-input');
       inp.type = 'text';
-      inp.placeholder = entry.captured || `Account ${slot + 1}`;
+      inp.placeholder = stripGmailSuffix(entry.captured) || `Account ${slot + 1}`;
       inp.value = entry.custom || '';
       inp.addEventListener('input', () => {
         state.accounts[String(slot)].custom = inp.value;
@@ -3197,7 +3552,11 @@
         setDisplayIfChanged(ui.saveBtn, 'none');
       } else {
         setDisplayIfChanged(ui.saveBtn, '');
-        ui.saveBtn.disabled = refs.saveBtn ? !isElementUsable(refs.saveBtn) : !isElementUsable(refs.moreBtn);
+        const saveUi = resolveSaveUiState();
+        setTextIfChanged(ui.saveBtn, saveUi.text);
+        ui.saveBtn.disabled = saveUi.disabled;
+        setAttrIfChanged(ui.saveBtn, 'data-active', saveUi.active ? '1' : '0');
+        if (ui.saveBtn.title !== saveUi.title) ui.saveBtn.title = saveUi.title;
       }
     }
 
@@ -3207,17 +3566,6 @@
       } else {
         setDisplayIfChanged(ui.shareBtn, '');
         ui.shareBtn.disabled = !isElementUsable(refs.shareBtn);
-      }
-    }
-
-    if (ui.rawBtn) {
-      if (inLibrary) {
-        setDisplayIfChanged(ui.rawBtn, 'none');
-      } else {
-        setDisplayIfChanged(ui.rawBtn, '');
-        const rawActive = refs.rawBtn?.getAttribute('aria-pressed') === 'true' || refs.rawBtn?.getAttribute('aria-checked') === 'true';
-        setAttrIfChanged(ui.rawBtn, 'data-active', rawActive ? '1' : '0');
-        ui.rawBtn.disabled = !(refs.rawBtn || refs.moreBtn);
       }
     }
 
@@ -3297,12 +3645,11 @@
     });
     ui.modelBtn.title = 'Switch model';
     ui.settingsBtn = makeButton('Settings', () => toggleSettingsPopover());
-    ui.saveBtn = makeButton('Save', triggerSaveAction);
+    ui.saveBtn = makeButton('Save', () => { triggerSaveAction(); });
     ui.shareBtn = makeButton('Share', () => {
       findToolbarOrMenuControls();
       state.nativeRefs.shareBtn?.click();
     });
-    ui.rawBtn = makeButton('Raw', toggleRawMode);
     ui.tokenPill = el('span', 'ais-token-pill', '—');
 
     leftGroup.append(
@@ -3312,7 +3659,6 @@
       ui.settingsBtn,
       ui.saveBtn,
       ui.shareBtn,
-      ui.rawBtn,
       ui.tokenPill
     );
 
@@ -3357,6 +3703,7 @@
     ui.sysPromptTa.addEventListener('input', () => {
       state.sessionSystemPrompt = ui.sysPromptTa.value;
       state.sysDraftHref = location.href;
+      state.lastUserInputTs = performance.now();
       scheduleDebouncedSystemPromptSync(ui.sysPromptTa.value);
     });
 
@@ -3367,7 +3714,7 @@
       ui.sysPromptTa.value = '';
       state.sessionSystemPrompt = '';
       state.sysDraftHref = location.href;
-      syncSystemPromptToNative('');
+      syncSystemPromptToNative('').then(() => scheduleMoreSaveProbe(500));
     });
     ui.sysSaveDefaultBtn = makeButton('Save as Default', () => {
       clearTimeout(state.sysSyncDebounceTimer);
@@ -3376,7 +3723,7 @@
       state.sessionSystemPrompt = ui.sysPromptTa.value;
       state.sysDraftHref = location.href;
       gmSet(STORAGE_KEYS.DEFAULT_SYS_PROMPT, state.defaultSystemPrompt);
-      syncSystemPromptToNative(state.defaultSystemPrompt);
+      syncSystemPromptToNative(state.defaultSystemPrompt).then(() => scheduleMoreSaveProbe(500));
       syncTopbarAndPopover();
     });
     const sysLoadDefaultBtn = makeButton('Use Default', () => {
@@ -3385,7 +3732,7 @@
       ui.sysPromptTa.value = state.defaultSystemPrompt;
       state.sessionSystemPrompt = state.defaultSystemPrompt;
       state.sysDraftHref = location.href;
-      syncSystemPromptToNative(state.defaultSystemPrompt);
+      syncSystemPromptToNative(state.defaultSystemPrompt).then(() => scheduleMoreSaveProbe(500));
     });
     sysActions.append(ui.sysClearBtn, sysLoadDefaultBtn, ui.sysSaveDefaultBtn);
     sysField.append(sysHeader, ui.sysPromptTa, sysActions);
@@ -3406,6 +3753,7 @@
       findToolbarOrMenuControls();
       state.nativeRefs.groundingBtn?.click();
       setTimeout(syncTopbarAndPopover, 120);
+      scheduleMoreSaveProbe(600);
     });
     groundRow.append(ui.groundingToggleBtn);
 
@@ -3416,6 +3764,7 @@
       findToolbarOrMenuControls();
       state.nativeRefs.urlContextBtn?.click();
       setTimeout(syncTopbarAndPopover, 120);
+      scheduleMoreSaveProbe(600);
     });
     urlRow.append(ui.urlContextToggleBtn);
 
@@ -3500,6 +3849,13 @@
       if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model') updateModelAnchorVar();
       syncTopbarAndPopover();
       syncAllTurnEditors();
+
+      const turnCount = document.querySelectorAll('ms-chat-turn').length;
+      if (turnCount !== state.lastTurnCount) {
+        state.lastTurnCount = turnCount;
+        if (!isLibraryRoute()) scheduleMoreSaveProbe(750);
+      }
+
       if (isNewChatRoute() && state.newChatAppliedKey !== `${location.pathname}${location.search}` && !state.newChatTimer) {
         scheduleNewChatDefaults();
       }
@@ -3521,13 +3877,14 @@
       }
     }
     for (const elNode of document.querySelectorAll(
-      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${ROUTE_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}], [${LIBRARY_FLEX_ATTR}]`
+      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${ROUTE_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${MORE_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}], [${LIBRARY_FLEX_ATTR}]`
     )) {
       elNode.removeAttribute(SCOPE_ATTR);
       elNode.removeAttribute(BOOT_ATTR);
       elNode.removeAttribute(ROUTE_ATTR);
       elNode.removeAttribute(REVEAL_ATTR);
       elNode.removeAttribute(SYS_SYNC_ATTR);
+      elNode.removeAttribute(MORE_SYNC_ATTR);
       elNode.removeAttribute(NATIVE_NAV_ATTR);
       elNode.removeAttribute(NATIVE_TOOLBAR_ATTR);
       elNode.removeAttribute(ZERO_STATE_ATTR);
@@ -3552,6 +3909,7 @@
       scanSubtree(document.body, true);
       scheduleUiSync();
       scheduleNewChatDefaults();
+      if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
       clearBootMask();
     }
   }
@@ -3568,13 +3926,19 @@
 
     state.active = false;
     state.sysSyncToken += 1;
+    state.moreProbeToken += 1;
     clearBootMask();
     clearRevealMode();
     clearTimeout(state.newChatTimer);
     state.newChatTimer = null;
-    clearTimeout(state.moreMenuTimer);
-    state.moreMenuTimer = null;
+    clearTimeout(state.moreProbeTimer);
+    state.moreProbeTimer = null;
     state.moreMenuBusy = false;
+    state.moreProbeRunning = false;
+    state.moreProbeSavingRetries = 0;
+    state.probedSaveInfo = null;
+    state.lastSavingSawActive = false;
+    state.lastTurnCount = 0;
     clearTimeout(state.sysSyncDebounceTimer);
     state.sysSyncDebounceTimer = null;
     state.sysSyncPending = null;
@@ -3611,7 +3975,14 @@
     closeOpenCdkOverlay();
     clearTimeout(state.sysSyncDebounceTimer);
     state.sysSyncDebounceTimer = null;
+    clearTimeout(state.moreProbeTimer);
+    state.moreProbeTimer = null;
     state.sysSyncToken += 1;
+    state.moreProbeToken += 1;
+    state.moreProbeSavingRetries = 0;
+    state.probedSaveInfo = null;
+    state.lastSavingSawActive = false;
+    state.lastTurnCount = 0;
     state.sysSyncPending = null;
     state.sysDrawerTa = null;
     state.sessionSystemPrompt = null;
@@ -3627,6 +3998,7 @@
       state.accountCaptureDoneForHref = '';
       if (isNewChatRoute(location.pathname)) scheduleNewChatDefaults();
       scheduleUiSync();
+      if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
     } else {
       deactivateScope();
     }
@@ -3686,7 +4058,7 @@
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['dir', 'contenteditable', 'aria-expanded', 'aria-checked']
+      attributeFilter: ['dir', 'contenteditable', 'aria-expanded', 'aria-checked', 'aria-disabled', 'disabled', 'class']
     });
     if (root instanceof ShadowRoot && state.active) scanSubtree(root, true);
   }
@@ -3705,6 +4077,7 @@
 
     document.addEventListener('click', (e) => {
       if (!state.active || e.target?.nodeType !== 1) return;
+      if (state.moreProbeRunning || state.moreMenuBusy || state.sysSyncRunning) return;
 
       const thoughtBlock = e.target.closest('model-thoughts, ms-thought-chunk, ms-agent-activity-steps');
       if (thoughtBlock && e.isTrusted) state.userExpandedThoughts.add(thoughtBlock);
@@ -3726,6 +4099,7 @@
         setTimeout(() => {
           clearRevealMode();
           syncTopbarAndPopover();
+          scheduleMoreSaveProbe(500);
         }, 140);
       }
 
@@ -3738,9 +4112,13 @@
 
       if (e.target.closest('ms-prompt-box button, ms-prompt-input-wrapper button, ms-run-button button')) {
         schedulePromptHeightReset();
+        scheduleMoreSaveProbe(900);
       }
       if (e.target.closest('ms-chat-turn')) {
         requestAnimationFrame(syncAllTurnEditors);
+        if (e.target.closest('.actions.hover-or-edit button, ms-chat-turn-options button')) {
+          scheduleMoreSaveProbe(700);
+        }
       }
       setTimeout(scheduleUiSync, 80);
     }, true);
@@ -3755,20 +4133,30 @@
 
     document.addEventListener('input', (e) => {
       if (!state.active) return;
+      state.lastUserInputTs = performance.now();
       let target = e.target;
       if (target?.nodeType !== 1) return;
       if (target.isContentEditable) {
         while (target.parentElement?.isContentEditable) target = target.parentElement;
         processElement(target, false);
+        scheduleMoreSaveProbe(950);
       } else if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
         if (!target.closest(`.${UI_IGNORE_CLASS}`)) processElement(target, false);
         if (target.value === '' && isPromptTextarea(target)) schedulePromptHeightReset();
-        else if (isTurnEditorTextarea(target)) syncTurnEditorTextarea(target);
+        else if (isTurnEditorTextarea(target)) {
+          syncTurnEditorTextarea(target);
+          scheduleMoreSaveProbe(950);
+        } else if (isPromptTextarea(target)) {
+          scheduleMoreSaveProbe(950);
+        }
       }
     }, true);
 
     document.addEventListener('keydown', (e) => {
       if (!state.active) return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        state.lastUserInputTs = performance.now();
+      }
       if (e.key === 'Escape') {
         if (document.documentElement?.hasAttribute(REVEAL_ATTR) || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
           closeOpenModelPicker();
@@ -3779,6 +4167,7 @@
       }
       if (e.key === 'Enter' && !e.shiftKey && isPromptTextarea(e.target)) {
         schedulePromptHeightReset();
+        scheduleMoreSaveProbe(1000);
       }
     }, true);
 
@@ -3810,6 +4199,7 @@
           scanSubtree(document.body, true);
           scheduleUiSync();
           scheduleNewChatDefaults();
+          if (!isLibraryRoute()) scheduleMoreSaveProbe(800);
           clearBootMask();
         }
       }, { once: true });
