@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio Minimal Dark Workspace & Persian BiDi
 // @namespace    aistudio-minimal-dark-workspace
-// @version      1.4.0
+// @version      1.4.1
 // @description  Strips Google AI Studio prompts and library into a minimal dark workspace with a slim single-row top bar, 0-5 account switcher, new-chat defaults, and Persian RTL/Vazirmatn support.
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -40,12 +40,14 @@
 
   const SCOPE_ATTR = 'data-ais-active';
   const BOOT_ATTR = 'data-ais-booting';
+  const ROUTE_ATTR = 'data-ais-route';
   const REVEAL_ATTR = 'data-ais-reveal';
   const SYS_SYNC_ATTR = 'data-ais-syncing-sys';
   const NATIVE_NAV_ATTR = 'data-ais-native-navbar';
   const NATIVE_TOOLBAR_ATTR = 'data-ais-native-toolbar';
   const ZERO_STATE_ATTR = 'data-ais-zero-state';
   const STRAY_ARROW_ATTR = 'data-ais-stray-arrow';
+  const LIBRARY_FLEX_ATTR = 'data-ais-library-flex';
   const UI_IGNORE_CLASS = 'ais-ui-ignore';
   const ACCOUNT_SLOTS = [0, 1, 2, 3, 4, 5];
 
@@ -121,6 +123,8 @@
     sysSyncRunning: false,
     sysSyncPending: null,
     sysSyncDebounceTimer: null,
+    sysSyncToken: 0,
+    sysDrawerTa: null,
     settingsOpen: false,
     labelEditorOpen: false,
     resetConfirmArmed: false,
@@ -128,16 +132,19 @@
     newChatRetries: 0,
     newChatTimer: null,
     lastRunSettingsClickTs: 0,
+    runSettingsOpenedByScript: false,
     revealTimer: null,
+    modelRevealOpenedAt: 0,
     moreMenuTimer: null,
     moreMenuBusy: false,
     accountCaptureDoneForHref: '',
     syncScheduled: false,
     syncRafId: null,
     userExpandedThoughts: new WeakSet(),
-    autoCollapsedThoughts: new WeakSet(),
+    autoCollapsedThoughts: new Set(),
     modifiedCopyBtns: new Map(),
     hiddenActionBtns: new Map(),
+    origPromptStyles: new Map(),
     nativeRefs: {
       navbarEl: null,
       toolbarEl: null,
@@ -213,7 +220,11 @@
       ms-navigation-drawer,
       [${NATIVE_NAV_ATTR}="1"],
       ms-header-root,
-      ms-header,
+      ms-header:not(ms-playground-toolbar ms-header, ms-toolbar ms-header),
+      ms-global-banner,
+      .offline-banner-wrapper,
+      .sidebar-overlay,
+      button.skip-content,
       mat-sidenav,
       .mat-drawer,
       .mat-drawer-backdrop,
@@ -222,6 +233,7 @@
       ms-compare-button,
       button[data-test-compare],
       ms-hallucinations-disclaimer,
+      ms-drive-permission-nudge,
       ms-prompt-carousel,
       ms-model-showcase,
       ms-zero-state-showcase,
@@ -235,21 +247,30 @@
       ms-promo-banner,
       ms-api-key-banner,
       ms-paid-api-key,
+      ms-paid-api-key-callout,
       ms-paid-api-key-button,
       ms-get-code-button,
       ms-history-drawer,
       ms-chat-bottom-overlay,
       ms-frozen-lake-overlay,
       ms-scroll-to-bottom,
+      [data-test-id*="scroll-to-bottom" i],
       [class*="scroll-to-bottom" i],
       [class*="scroll-bottom" i],
       [class*="jump-to-bottom" i],
       [${STRAY_ARROW_ATTR}="1"],
+      ms-playground-toolbar button[aria-label="Make this an app"],
+      ms-header button[aria-label="Make this an app"],
+      ms-header button[mattooltip="Make this an app"],
       .upgrade-card-wrapper,
       .mat-ripple-element,
       .mdc-button__ripple,
       .mdc-icon-button__ripple
     ) {
+      display: none !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] router-outlet {
       display: none !important;
     }
 
@@ -261,6 +282,7 @@
       .layout-wrapper[role="main"],
       .layout-main,
       .router-outlet-wrapper,
+      .router-outlet-wrapper > :not(router-outlet),
       ms-prompt-renderer,
       ms-prompt-switcher,
       ms-chunk-editor,
@@ -268,15 +290,21 @@
     ) {
       display: flex !important;
       flex-direction: column !important;
-      flex: 1 1 auto !important;
-      height: 100% !important;
+      flex: 1 1 0% !important;
+      height: auto !important;
       min-height: 0 !important;
+      min-width: 0 !important;
       width: 100% !important;
       max-width: 100% !important;
       margin: 0 !important;
       padding-left: 0 !important;
       margin-left: 0 !important;
       margin-inline-start: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] section.chunk-editor-main {
+      justify-content: flex-start !important;
+      overflow: hidden !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(
@@ -289,6 +317,7 @@
       padding-left: 0 !important;
       width: 100% !important;
       max-width: 100% !important;
+      min-height: 0 !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(
@@ -316,12 +345,13 @@
       right: 12px !important;
       left: auto !important;
       width: 340px !important;
-      max-height: 78vh !important;
+      max-height: 78dvh !important;
       visibility: hidden !important;
       opacity: 0 !important;
       pointer-events: none !important;
       z-index: 5 !important;
       overflow-y: auto !important;
+      transform: none !important;
     }
 
     html[${SCOPE_ATTR}="1"][${SYS_SYNC_ATTR}="1"] :is(
@@ -330,7 +360,8 @@
       ms-run-settings,
       ms-prompt-run-settings,
       ms-system-instructions,
-      ms-system-instructions-panel
+      ms-system-instructions-panel,
+      ms-sliding-right-panel
     ) {
       visibility: hidden !important;
       pointer-events: none !important;
@@ -338,22 +369,43 @@
     }
 
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
+      opacity: 1 !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
       z-index: 2147483002 !important;
       overflow: visible !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) {
-      top: 48px !important;
-      left: var(--ais-model-left, 12px) !important;
-      right: auto !important;
-      bottom: auto !important;
-      width: 380px !important;
-      max-width: calc(100vw - 24px) !important;
-      height: auto !important;
-      max-height: 75vh !important;
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] :is(
+      ms-right-side-panel,
+      ms-right-side-panel > .content-container,
+      ms-run-settings,
+      ms-run-settings .settings-items-wrapper,
+      ms-run-settings .scrollable-area,
+      ms-prompt-run-settings-switcher,
+      ms-prompt-run-settings,
+      .selector-container,
+      .settings-model-selector,
+      .item-input-form-field,
+      ms-model-selector
+    ) {
+      transform: none !important;
+      filter: none !important;
+      contain: none !important;
+      clip-path: none !important;
+      overflow: visible !important;
+      opacity: 1 !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel :is(ms-sliding-right-panel, ms-model-carousel, ms-model-selector-v3, ms-model-selector-two-column) {
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel :is(
+      ms-model-selector > ms-sliding-right-panel:has(> *),
+      ms-model-selector-v3 > ms-sliding-right-panel:has(> *),
+      ms-model-selector-two-column > ms-sliding-right-panel:has(> *),
+      ms-sliding-right-panel:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid),
+      ms-model-carousel,
+      ms-model-selector-v3,
+      ms-model-selector-two-column
+    ) {
       position: fixed !important;
       top: 48px !important;
       left: var(--ais-model-left, 12px) !important;
@@ -362,7 +414,7 @@
       width: 380px !important;
       max-width: calc(100vw - 24px) !important;
       height: auto !important;
-      max-height: 75vh !important;
+      max-height: 75dvh !important;
       overflow-y: auto !important;
       visibility: visible !important;
       opacity: 1 !important;
@@ -376,13 +428,19 @@
       transform: none !important;
     }
 
-    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel ms-sliding-right-panel :is(ms-model-carousel, ms-model-selector-two-column) {
+    html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="model"] ms-right-side-panel ms-sliding-right-panel :is(
+      ms-model-carousel,
+      ms-model-selector-v3,
+      ms-model-selector-two-column
+    ) {
       position: static !important;
       width: 100% !important;
       max-height: none !important;
       border: 0 !important;
       padding: 0 !important;
       background: transparent !important;
+      visibility: visible !important;
+      opacity: 1 !important;
     }
 
     html[${SCOPE_ATTR}="1"][${REVEAL_ATTR}="thinking"] :is(ms-right-side-panel, ms-run-settings, ms-prompt-run-settings) :is(ms-thinking-level-setting, ms-thinking-budget-setting) {
@@ -393,9 +451,13 @@
       border: 1px solid var(--ais-border-strong) !important;
       border-radius: 10px !important;
       padding: 10px !important;
-      max-height: 75vh !important;
+      max-height: 75dvh !important;
       overflow-y: auto !important;
       box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(.mat-mdc-select-panel, .mat-mdc-menu-panel) {
+      z-index: 2147483002 !important;
     }
 
     html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid) {
@@ -406,7 +468,8 @@
       bottom: auto !important;
       width: 380px !important;
       max-width: calc(100vw - 24px) !important;
-      max-height: 75vh !important;
+      max-height: 75dvh !important;
+      margin: 0 !important;
       transform: none !important;
       z-index: 2147483002 !important;
     }
@@ -414,7 +477,7 @@
     html[${SCOPE_ATTR}="1"] .cdk-overlay-pane:has(ms-model-carousel, ms-model-carousel-row, ms-model-selector-two-column, ms-model-category-grid) > * {
       width: 100% !important;
       max-width: 100% !important;
-      max-height: 75vh !important;
+      max-height: 75dvh !important;
       overflow-y: auto !important;
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border-strong) !important;
@@ -440,9 +503,11 @@
     html[${SCOPE_ATTR}="1"] :is(
       ms-app,
       ms-app > div,
+      .banner-and-app-container,
       .makersuite-layout,
       .layout-wrapper[role="main"],
       .layout-main,
+      .router-outlet-wrapper,
       ms-prompt-switcher,
       ms-prompt-renderer,
       ms-chunk-editor,
@@ -463,13 +528,15 @@
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-session footer
+      ms-chat-session footer,
+      section.chunk-editor-main > footer
     )::before,
     html[${SCOPE_ATTR}="1"] :is(
       ms-chat-session,
       ms-autoscroll-container,
       ms-prompt-switcher,
-      ms-chat-session footer
+      ms-chat-session footer,
+      section.chunk-editor-main > footer
     )::after {
       background: transparent !important;
       background-color: transparent !important;
@@ -484,6 +551,7 @@
       display: flex !important;
       flex-direction: column !important;
       flex: 1 1 0% !important;
+      height: auto !important;
       min-height: 0 !important;
       width: 100% !important;
       max-width: 100% !important;
@@ -494,12 +562,20 @@
     }
 
     html[${SCOPE_ATTR}="1"] ms-autoscroll-container {
+      display: block !important;
       flex: 1 1 0% !important;
+      height: auto !important;
       min-height: 0 !important;
       overflow-y: auto !important;
+      overflow-x: hidden !important;
+      overscroll-behavior: contain !important;
       width: 100% !important;
       max-width: 100% !important;
       margin: 0 !important;
+    }
+
+    html[${SCOPE_ATTR}="1"] ms-autoscroll-container > div {
+      width: 100% !important;
     }
 
     html[${SCOPE_ATTR}="1"] ms-chat-session:has(ms-chat-turn) .chat-session-content {
@@ -508,14 +584,17 @@
 
     html[${SCOPE_ATTR}="1"] section.chunk-editor-main > footer,
     html[${SCOPE_ATTR}="1"] ms-chat-session footer {
+      position: relative !important;
+      flex: 0 0 auto !important;
       flex-shrink: 0 !important;
       margin-top: auto !important;
-      padding: 8px 20px 16px 20px !important;
+      padding: 8px 20px 14px 20px !important;
       background: var(--ais-bg) !important;
       background-color: var(--ais-bg) !important;
       background-image: none !important;
       width: 100% !important;
       box-sizing: border-box !important;
+      overflow: visible !important;
       z-index: 3 !important;
     }
 
@@ -526,7 +605,12 @@
       box-sizing: border-box !important;
     }
 
+    html[${SCOPE_ATTR}="1"] .chat-session-content {
+      padding: 12px 20px 8px !important;
+    }
+
     html[${SCOPE_ATTR}="1"] ms-prompt-box {
+      display: block !important;
       background: transparent !important;
       background-color: transparent !important;
       background-image: none !important;
@@ -611,8 +695,22 @@
       contain: none !important;
       overflow: visible !important;
       max-height: none !important;
+      height: auto !important;
     }
-    html[${SCOPE_ATTR}="1"] ms-chat-turn :is(ms-autosize-textarea, ms-chunk-editor, .chunk-editor-main):has(textarea),
+    html[${SCOPE_ATTR}="1"] ms-chat-turn :is(
+      .chat-turn-container,
+      .virtual-scroll-container,
+      .turn-content,
+      ms-autosize-textarea,
+      ms-chunk-editor,
+      .chunk-editor-main
+    ):has(textarea, [contenteditable="true"]) {
+      height: auto !important;
+      max-height: none !important;
+      min-height: 0 !important;
+      overflow: visible !important;
+      flex: 0 0 auto !important;
+    }
     html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> ms-autosize-textarea),
     html[${SCOPE_ATTR}="1"] ms-chat-turn div:has(> textarea) {
       max-height: none !important;
@@ -640,16 +738,44 @@
       overflow: visible !important;
     }
 
-    html[${SCOPE_ATTR}="1"] :is(ms-library, ms-library-table, .library-container) {
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] [${LIBRARY_FLEX_ATTR}="1"] {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 0% !important;
+      min-height: 0 !important;
+      height: auto !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      overflow: hidden !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] ms-library {
+      display: flex !important;
+      flex-direction: column !important;
+      flex: 1 1 0% !important;
+      height: auto !important;
+      min-height: 0 !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 !important;
+      padding: 18px 20px !important;
+      overflow-y: auto !important;
+      overflow-x: hidden !important;
+      background: var(--ais-bg) !important;
+      color: var(--ais-text) !important;
+      box-sizing: border-box !important;
+    }
+
+    html[${SCOPE_ATTR}="1"][${ROUTE_ATTR}="library"] :is(.library-container, ms-library-table) {
       background: var(--ais-bg) !important;
       color: var(--ais-text) !important;
       max-width: 980px !important;
       width: 100% !important;
       margin-inline: auto !important;
-      padding: 18px 20px !important;
-      overflow-y: auto !important;
-      flex: 1 1 auto !important;
-      min-height: 0 !important;
+      padding: 0 !important;
+      overflow: visible !important;
+      flex: 0 0 auto !important;
+      box-sizing: border-box !important;
     }
 
     html[${SCOPE_ATTR}="1"] :is(ms-library-table table.mat-mdc-table, ms-library table, ms-library mat-table, ms-library .mat-mdc-table) {
@@ -700,6 +826,19 @@
       align-items: center !important;
       gap: 5px !important;
       min-width: 0 !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-group-left {
+      overflow-x: auto !important;
+      scrollbar-width: none !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-group-left::-webkit-scrollbar {
+      display: none !important;
+    }
+
+    #${UI_IDS.TOPBAR} .ais-group-right {
+      flex-shrink: 0 !important;
     }
 
     #${UI_IDS.TOPBAR} .ais-acct-strip {
@@ -778,7 +917,7 @@
       z-index: 2147483001 !important;
       width: 340px !important;
       max-width: calc(100vw - 24px) !important;
-      max-height: calc(100vh - 64px) !important;
+      max-height: calc(100dvh - 64px) !important;
       overflow-y: auto !important;
       background: var(--ais-surface) !important;
       border: 1px solid var(--ais-border-strong) !important;
@@ -983,6 +1122,44 @@
   let settleTimer = null;
   let fontFallbackCss = null;
   let fontLoadedFace = null;
+
+  function setTextIfChanged(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  function setAttrIfChanged(node, name, val) {
+    if (node && node.getAttribute(name) !== val) node.setAttribute(name, val);
+  }
+
+  function setDisplayIfChanged(node, val) {
+    if (!node) return;
+    if (val === '') {
+      if (node.style.display !== '') node.style.removeProperty('display');
+    } else if (node.style.display !== val) {
+      node.style.display = val;
+    }
+  }
+
+  function isOurUi(node) {
+    const elNode = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(elNode && elNode.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}`));
+  }
+
+  function dispatchEscape() {
+    const target = document.activeElement && document.activeElement !== document.documentElement
+      ? document.activeElement
+      : document.body;
+    try {
+      target.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true
+      }));
+    } catch {}
+  }
 
   function upsertStyle(root, id, cssText) {
     if (!root || !cssText || !state.active) return;
@@ -1820,7 +1997,8 @@
     if (now - state.lastRunSettingsClickTs < 350) return false;
 
     const toggleBtn =
-      document.querySelector('button[aria-label="Toggle run settings panel"], button[aria-label*="run settings" i]') ||
+      document.querySelector('button[aria-label="Toggle run settings panel"]') ||
+      [...document.querySelectorAll('button[aria-label*="run settings" i]')].find((b) => !/close/i.test(b.getAttribute('aria-label') || '')) ||
       [...document.querySelectorAll('ms-toolbar button, ms-playground-toolbar button, ms-header-root button, button')].find((b) => {
         if (b.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-chat-turn, ms-prompt-box`)) return false;
         const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
@@ -1828,6 +2006,7 @@
       });
     if (toggleBtn && isElementUsable(toggleBtn)) {
       state.lastRunSettingsClickTs = now;
+      state.runSettingsOpenedByScript = true;
       toggleBtn.click();
       return isRunSettingsMounted();
     }
@@ -1944,39 +2123,47 @@
     return null;
   }
 
+  const ZERO_STATE_STOP_SELECTOR = [
+    'app-root', 'ms-app', '.banner-and-app-container', '.makersuite-layout',
+    '.layout-wrapper', '.layout-main', '.router-outlet-wrapper',
+    'ms-prompt-renderer', 'ms-prompt-switcher', 'ms-chunk-editor', 'section.chunk-editor-main',
+    '.chat-container', '.chat-view-container', 'ms-chat-session', 'ms-autoscroll-container',
+    '.chat-session-content', 'footer', 'ms-library', 'ms-library-table'
+  ].join(', ');
+
   function detectAndHideZeroStateShowcase() {
     if (!state.active || !isNewChatRoute() || document.querySelector('ms-chat-turn')) return;
-    const scope = document.querySelector('ms-chat-session, ms-prompt-switcher, ms-autoscroll-container, [role="main"]') || document.body;
+    const scope = document.querySelector('.chat-view-container, ms-chat-session, ms-prompt-switcher');
     if (!scope) return;
 
-    const tagCandidates = scope.querySelectorAll(
-      '[class*="zero-state" i], [class*="showcase" i], [class*="suggestion" i], [class*="hero" i], [class*="starter" i], ms-app-card'
-    );
+    const isProtectedNode = (elNode) => {
+      if (!elNode || elNode === document.body || elNode === document.documentElement) return true;
+      if (elNode.matches(ZERO_STATE_STOP_SELECTOR)) return true;
+      return Boolean(elNode.querySelector('ms-autoscroll-container, ms-chat-session, ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, footer, textarea, [contenteditable="true"]'));
+    };
+
     const markSafeContainer = (node) => {
+      if (isProtectedNode(node)) return;
       let target = node;
-      while (
-        target.parentElement &&
-        target.parentElement !== scope &&
-        target.parentElement !== document.body &&
-        !target.parentElement.matches('ms-chat-session, ms-prompt-switcher, ms-autoscroll-container, .chat-session-content') &&
-        !target.parentElement.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea, [contenteditable="true"]')
-      ) {
+      while (target.parentElement && target.parentElement !== scope && !isProtectedNode(target.parentElement)) {
         target = target.parentElement;
       }
-      if (!target.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea, [contenteditable="true"]')) {
+      if (!isProtectedNode(target)) {
         target.setAttribute(ZERO_STATE_ATTR, '1');
       }
     };
 
+    const tagCandidates = scope.querySelectorAll(
+      '[class*="zero-state" i], [class*="showcase" i], [class*="suggestion" i], [class*="hero" i], [class*="starter" i], ms-app-card'
+    );
     for (const node of tagCandidates) {
       if (isExcludedNativeShellCandidate(node)) continue;
-      if (node.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea')) continue;
       markSafeContainer(node);
     }
 
     for (const node of scope.querySelectorAll('h1, h2, h3, p, span, a, div')) {
       if (isExcludedNativeShellCandidate(node) || node.closest(`[${ZERO_STATE_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${NATIVE_NAV_ATTR}="1"]`)) continue;
-      if (node.querySelector('ms-prompt-box, ms-prompt-input-wrapper, ms-chat-turn, textarea')) continue;
+      if (isProtectedNode(node)) continue;
       const txt = (node.textContent || '').trim();
       if (!txt || txt.length > 160) continue;
       if (
@@ -1991,15 +2178,18 @@
     if (!state.active || isLibraryRoute()) return;
     const minRight = window.innerWidth - 96;
     const maxBottom = window.innerHeight - 16;
-    const ARROW_TEXT_RE = /^(?:keyboard_arrow_down|expand_more|arrow_downward|stat_minus_1|south|chevron_right|chevron_left|expand_less|keyboard_arrow_up|⌄|▾|▼|∨|˅|›|‹)?$/i;
+    const ARROW_TEXT_RE = /^(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_downward|arrow_upward|stat_minus_1|south|north|chevron_right|chevron_left|⌄|▾|▼|∨|˅|›|‹)$/i;
+    const SCROLL_HINT_RE = /\b(scroll|bottom|jump|arrow|chevron|down|collapse|expand)\b/i;
+
     const candidates = document.querySelectorAll(
       'button, [role="button"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, svg, span, i'
     );
     for (const node of candidates) {
       if (node.hasAttribute(STRAY_ARROW_ATTR) || isExcludedNativeShellCandidate(node)) continue;
-      if (node.closest(`button[id^="scrollbar-item-"], [${NATIVE_NAV_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${ZERO_STATE_ATTR}="1"], [${STRAY_ARROW_ATTR}="1"]`)) {
+      if (node.closest(`footer, ms-chat-turn, ms-prompt-box, ms-prompt-box-tools, ms-horizontal-scroll, button[id^="scrollbar-item-"], [${NATIVE_NAV_ATTR}="1"], [${NATIVE_TOOLBAR_ATTR}="1"], [${ZERO_STATE_ATTR}="1"], [${STRAY_ARROW_ATTR}="1"]`)) {
         continue;
       }
+
       const rect = node.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0 || rect.width > 60 || rect.height > 60) continue;
       if (rect.right < minRight || rect.top <= 48 || rect.bottom >= maxBottom) continue;
@@ -2007,34 +2197,57 @@
       const isActionableTag = node.matches('button, [role="button"]');
       const parentBtn = isActionableTag ? node : node.closest('button, [role="button"]');
       if (!isActionableTag && parentBtn) {
-        if (parentBtn.matches('button[id^="scrollbar-item-"]') || isExcludedNativeShellCandidate(parentBtn)) continue;
+        if (parentBtn.matches('button[id^="scrollbar-item-"]') || parentBtn.closest('footer, ms-chat-turn, ms-prompt-box, ms-prompt-box-tools, ms-horizontal-scroll') || isExcludedNativeShellCandidate(parentBtn)) {
+          continue;
+        }
       }
 
       const target = parentBtn || node;
-      if (target.closest('ms-items-scrollbar, ms-prompt-scrollbar') && target.querySelector('.items-scrollbar-dot, .scrollbar-handle, .scrollbar-line')) {
-        continue;
-      }
+      const targetRect = target.getBoundingClientRect();
+      if (targetRect.width > 64 || targetRect.height > 64) continue;
 
       const rawTxt = (target.textContent || '').replace(/\s+/g, ' ').trim();
       const nonIconTxt = getNonIconText(target);
-      const isArrowText = ARROW_TEXT_RE.test(rawTxt);
+      const isArrowText = rawTxt !== '' && ARROW_TEXT_RE.test(rawTxt);
       if (nonIconTxt !== '' && !ARROW_TEXT_RE.test(nonIconTxt)) continue;
+
+      const lbl = getLabel(target);
+      const hasScrollHint = SCROLL_HINT_RE.test(`${lbl} ${target.className || ''}`);
+      const inScrollbar = Boolean(target.closest('ms-items-scrollbar, ms-prompt-scrollbar'));
+      if (inScrollbar) {
+        if (target.querySelector('.items-scrollbar-dot, .scrollbar-handle, .scrollbar-line, [class*="dot" i]')) continue;
+        if (!isArrowText && !hasScrollHint && rawTxt !== '') continue;
+      }
 
       const fontFam = getComputedStyle(node).fontFamily || '';
       const isSymbolFont = /(?:Symbols|Icons)/i.test(fontFam);
-      const lbl = getLabel(target);
-      const hasSvgOnly = Boolean(target.matches('svg') || target.querySelector('svg'));
-      const hasScrollHint = /\b(scroll|bottom|down|collapse|expand|chevron|arrow)\b/i.test(`${lbl} ${target.className || ''}`);
+      const hasSvg = Boolean(target.matches('svg') || target.querySelector('svg'));
 
-      if ((rawTxt !== '' && isArrowText) || isSymbolFont || hasScrollHint || hasSvgOnly || (isActionableTag && rawTxt === '')) {
+      if (isArrowText || hasScrollHint || (isSymbolFont && rawTxt !== '') || (hasSvg && nonIconTxt === '') || (inScrollbar && rawTxt === '')) {
         target.setAttribute(STRAY_ARROW_ATTR, '1');
       }
     }
   }
 
+  function syncLibraryFlexAncestors() {
+    if (!isLibraryRoute()) {
+      for (const elNode of document.querySelectorAll(`[${LIBRARY_FLEX_ATTR}]`)) {
+        elNode.removeAttribute(LIBRARY_FLEX_ATTR);
+      }
+      return;
+    }
+    const lib = document.querySelector('ms-library');
+    if (!lib) return;
+    let curr = lib.parentElement;
+    while (curr && curr !== document.body && !curr.matches('.router-outlet-wrapper')) {
+      setAttrIfChanged(curr, LIBRARY_FLEX_ATTR, '1');
+      curr = curr.parentElement;
+    }
+  }
+
   function findNativeSystemInstructionsTextarea() {
     const candidates = document.querySelectorAll(
-      'ms-system-instructions textarea, ms-system-instructions-panel textarea, ' +
+      'ms-system-instructions textarea, ms-system-instructions-panel textarea, ms-sliding-right-panel textarea, ' +
       '.cdk-overlay-container textarea, [role="dialog"] textarea, mat-dialog-container textarea, ' +
       'ms-right-side-panel textarea, ms-run-settings textarea, ms-prompt-run-settings textarea'
     );
@@ -2060,16 +2273,54 @@
 
   function findNativeSystemInstructionsOpener() {
     const direct = document.querySelector(
-      'ms-system-instructions-panel button, ms-system-instructions button, ms-system-instructions-panel [role="button"], button[aria-label*="system instructions" i]'
+      'button[data-test-system-instructions-card], ms-system-instructions-panel button.system-instructions-card, ms-system-instructions-panel button, ms-system-instructions button, ms-system-instructions-panel [role="button"], button[aria-label*="system instructions" i]'
     );
-    if (direct && !isExcludedNativeShellCandidate(direct)) return direct;
+    if (direct && !direct.closest(`#${UI_IDS.TOPBAR}, .ais-popover, .${UI_IGNORE_CLASS}, ms-prompt-box, ms-chat-turn`)) {
+      return direct;
+    }
     const scope = document.querySelector('ms-run-settings, ms-prompt-run-settings, ms-right-side-panel');
     if (!scope) return null;
     return [...scope.querySelectorAll('button, [role="button"]')].find((b) => /system instructions/i.test(getLabel(b))) || null;
   }
 
+  function closeNativeSystemInstructionsDrawer(ta) {
+    const panel = (ta && ta.closest('ms-sliding-right-panel, .cdk-overlay-pane, [role="dialog"], mat-dialog-container, ms-system-instructions, ms-system-instructions-panel')) ||
+      document.querySelector('ms-system-instructions-panel ms-sliding-right-panel:not(:empty), ms-system-instructions ms-sliding-right-panel:not(:empty)');
+    if (panel) {
+      const closeBtn =
+        panel.querySelector('button.back-button, button[aria-label*="close" i], button[aria-label*="back" i], button[aria-label*="done" i]') ||
+        [...panel.querySelectorAll('button')].find((b) => {
+          const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
+          const lbl = getLabel(b);
+          return icon === 'close' || icon === 'arrow_back' || icon === 'chevron_left' || /\bclose\b|\bback\b/.test(lbl) || getNonIconText(b).toLowerCase() === 'close';
+        });
+      if (closeBtn && isElementUsable(closeBtn)) {
+        closeBtn.click();
+        return;
+      }
+    }
+    const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+    if (backdrop && ta?.closest('.cdk-overlay-pane')) backdrop.click();
+    else dispatchEscape();
+  }
+
   function restoreFocusIfLost(prevFocus) {
-    if (prevFocus && prevFocus.isConnected && document.activeElement !== prevFocus && typeof prevFocus.focus === 'function') {
+    const active = document.activeElement;
+    if (
+      active &&
+      active !== document.body &&
+      typeof active.closest === 'function' &&
+      active.closest('ms-system-instructions-panel, ms-system-instructions, ms-sliding-right-panel, ms-right-side-panel, .cdk-overlay-container')
+    ) {
+      try { active.blur(); } catch {}
+    }
+    if (
+      prevFocus &&
+      prevFocus.isConnected &&
+      prevFocus !== document.body &&
+      document.activeElement !== prevFocus &&
+      typeof prevFocus.focus === 'function'
+    ) {
       try { prevFocus.focus({ preventScroll: true }); } catch {}
     }
   }
@@ -2082,8 +2333,10 @@
     }
 
     state.sysSyncRunning = true;
+    const token = ++state.sysSyncToken;
     const prevFocus = document.activeElement;
     let didOpenDrawer = false;
+    let didCloseDrawer = false;
     let ta = findNativeSystemInstructionsTextarea();
 
     try {
@@ -2091,56 +2344,134 @@
 
       if (!ta) {
         ensureRunSettingsMounted();
-        const opener = findNativeSystemInstructionsOpener();
+        let opener = findNativeSystemInstructionsOpener();
+        if (!opener) {
+          for (let i = 0; i < 8; i++) {
+            await sleep(35);
+            if (!state.active || token !== state.sysSyncToken) return;
+            opener = findNativeSystemInstructionsOpener();
+            if (opener) break;
+          }
+        }
         if (opener && isElementUsable(opener)) {
           opener.click();
           didOpenDrawer = true;
           restoreFocusIfLost(prevFocus);
-          for (let i = 0; i < 12; i++) {
+          for (let i = 0; i < 14; i++) {
             await sleep(40);
-            if (!state.active) return;
+            if (!state.active || token !== state.sysSyncToken) return;
+            restoreFocusIfLost(prevFocus);
             ta = findNativeSystemInstructionsTextarea();
             if (ta) break;
           }
         }
       }
 
+      if (!state.active || token !== state.sysSyncToken) return;
+
       if (ta && (!onlyIfEmpty || ta.value.trim() === '')) {
+        state.sysDrawerTa = ta;
         setNativeInputValue(ta, text);
         restoreFocusIfLost(prevFocus);
       }
 
       if (didOpenDrawer) {
-        await sleep(45);
-        if (ta) {
-          const drawer = ta.closest('.cdk-overlay-pane, [role="dialog"], mat-dialog-container, ms-system-instructions, ms-system-instructions-panel, ms-right-side-panel');
-          const closeBtn = drawer
-            ? [...drawer.querySelectorAll('button')].find((b) => {
-                const lbl = getLabel(b);
-                return lbl.includes('close') || (b.getAttribute('iconname') || '').toLowerCase() === 'close';
-              })
-            : null;
-          if (closeBtn && isElementUsable(closeBtn)) {
-            closeBtn.click();
-          } else {
-            const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
-            if (backdrop && ta.closest('.cdk-overlay-pane')) backdrop.click();
-            else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-          }
-          await sleep(60);
-        }
+        await sleep(50);
+        if (!state.active || token !== state.sysSyncToken) return;
+        didCloseDrawer = true;
+        closeNativeSystemInstructionsDrawer(ta);
+        await sleep(60);
       }
       restoreFocusIfLost(prevFocus);
     } finally {
+      if (didOpenDrawer && !didCloseDrawer && state.active) {
+        closeNativeSystemInstructionsDrawer(ta);
+      }
       document.documentElement?.removeAttribute(SYS_SYNC_ATTR);
       restoreFocusIfLost(prevFocus);
+      requestAnimationFrame(() => restoreFocusIfLost(prevFocus));
+      state.sysDrawerTa = null;
       state.sysSyncRunning = false;
 
-      if (state.sysSyncPending !== null && state.active) {
+      if (state.sysSyncPending !== null && state.active && token === state.sysSyncToken) {
         const next = state.sysSyncPending;
         state.sysSyncPending = null;
         syncSystemPromptToNative(next.text, { onlyIfEmpty: next.onlyIfEmpty });
       }
+    }
+  }
+
+  async function readSystemPromptFromNativeSilently() {
+    if (!state.active || isLibraryRoute() || state.sysSyncRunning || isNewChatRoute()) return;
+    if (state.sysDraftHref === location.href && state.sessionSystemPrompt !== null) return;
+
+    const existingTa = findNativeSystemInstructionsTextarea();
+    if (existingTa) {
+      state.sessionSystemPrompt = existingTa.value;
+      state.sysDraftHref = location.href;
+      syncTopbarAndPopover();
+      return;
+    }
+
+    state.sysSyncRunning = true;
+    const token = ++state.sysSyncToken;
+    const prevFocus = document.activeElement;
+    const targetHref = location.href;
+    let didOpenDrawer = false;
+    let didCloseDrawer = false;
+    let ta = null;
+
+    try {
+      document.documentElement?.setAttribute(SYS_SYNC_ATTR, '1');
+      ensureRunSettingsMounted();
+      let opener = findNativeSystemInstructionsOpener();
+      if (!opener) {
+        for (let i = 0; i < 8; i++) {
+          await sleep(35);
+          if (!state.active || location.href !== targetHref || token !== state.sysSyncToken) return;
+          opener = findNativeSystemInstructionsOpener();
+          if (opener) break;
+        }
+      }
+      if (opener && isElementUsable(opener)) {
+        opener.click();
+        didOpenDrawer = true;
+        restoreFocusIfLost(prevFocus);
+        for (let i = 0; i < 14; i++) {
+          await sleep(40);
+          if (!state.active || location.href !== targetHref || token !== state.sysSyncToken) return;
+          restoreFocusIfLost(prevFocus);
+          ta = findNativeSystemInstructionsTextarea();
+          if (ta) break;
+        }
+      }
+      if (ta && state.sysDraftHref !== targetHref) {
+        state.sysDrawerTa = ta;
+        state.sessionSystemPrompt = ta.value;
+        state.sysDraftHref = targetHref;
+      }
+      if (didOpenDrawer) {
+        await sleep(40);
+        if (!state.active || token !== state.sysSyncToken) return;
+        didCloseDrawer = true;
+        closeNativeSystemInstructionsDrawer(ta);
+        await sleep(55);
+      }
+    } finally {
+      if (didOpenDrawer && !didCloseDrawer && state.active) {
+        closeNativeSystemInstructionsDrawer(ta);
+      }
+      document.documentElement?.removeAttribute(SYS_SYNC_ATTR);
+      restoreFocusIfLost(prevFocus);
+      requestAnimationFrame(() => restoreFocusIfLost(prevFocus));
+      state.sysDrawerTa = null;
+      state.sysSyncRunning = false;
+      if (state.sysSyncPending !== null && state.active && token === state.sysSyncToken) {
+        const next = state.sysSyncPending;
+        state.sysSyncPending = null;
+        syncSystemPromptToNative(next.text, { onlyIfEmpty: next.onlyIfEmpty });
+      }
+      syncTopbarAndPopover();
     }
   }
 
@@ -2209,7 +2540,7 @@
 
     if (!refs.tokenEl && toolbar) {
       refs.tokenEl = [...toolbar.querySelectorAll('span, div, h3')].find((elNode) => (
-        elNode.children.length <= 1 &amp;&amp; /\b\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\b/i.test(elNode.textContent || '')
+        elNode.children.length <= 1 && /\b\d[\d,]*(?:\s*\/\s*[\d,]+)?\s*tokens?\b/i.test(elNode.textContent || '')
       )) || null;
     }
 
@@ -2241,7 +2572,7 @@
       if (pane.childElementCount === 0) continue;
       if (pane.querySelector('mat-tooltip-component')) continue;
       const rect = pane.getBoundingClientRect();
-      if (rect.width > 120 && rect.height > 120) return true;
+      if (rect.width > 60 && rect.height > 60) return true;
     }
     return false;
   }
@@ -2257,9 +2588,21 @@
     return false;
   }
 
+  function getOpenInlineModelPanels() {
+    return [...document.querySelectorAll(
+      'ms-right-side-panel ms-model-selector ms-sliding-right-panel, ' +
+      'ms-right-side-panel ms-model-selector-v3 ms-sliding-right-panel, ' +
+      'ms-right-side-panel ms-model-selector-two-column ms-sliding-right-panel, ' +
+      'ms-right-side-panel ms-sliding-right-panel'
+    )].filter((p) => {
+      if (p.childElementCount === 0) return false;
+      if (p.closest('ms-system-instructions-panel, ms-system-instructions')) return false;
+      return true;
+    });
+  }
+
   function hasOpenInlineModelPanel() {
-    const panel = document.querySelector('ms-right-side-panel ms-sliding-right-panel');
-    return Boolean(panel && panel.childElementCount > 0);
+    return getOpenInlineModelPanels().length > 0;
   }
 
   function updateModelAnchorVar() {
@@ -2271,30 +2614,47 @@
     document.documentElement.style.setProperty('--ais-model-left', `${leftPx}px`);
   }
 
+  function clearRevealMode() {
+    clearTimeout(state.revealTimer);
+    state.revealTimer = null;
+    state.modelRevealOpenedAt = 0;
+    document.documentElement?.removeAttribute(REVEAL_ATTR);
+  }
+
   function closeOpenModelPicker() {
     clearRevealMode();
-    const slidingPanel = document.querySelector('ms-right-side-panel ms-sliding-right-panel');
-    if (slidingPanel && slidingPanel.childElementCount > 0) {
-      const backBtn = slidingPanel.querySelector('button.back-button, button[aria-label*="back" i], button[aria-label*="close" i]');
+    for (const slidingPanel of getOpenInlineModelPanels()) {
+      const backBtn =
+        slidingPanel.querySelector('button.back-button, button[aria-label*="back" i], button[aria-label*="close" i]') ||
+        [...slidingPanel.querySelectorAll('button')].find((b) => {
+          const icon = (b.getAttribute('iconname') || b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined')?.textContent || '').trim().toLowerCase();
+          return icon === 'arrow_back' || icon === 'close' || icon === 'chevron_left';
+        });
       if (backBtn && isElementUsable(backBtn)) backBtn.click();
     }
     if (hasOpenModelOverlay()) {
       const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
-      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      else dispatchEscape();
     }
   }
 
-  function clearRevealMode() {
-    clearTimeout(state.revealTimer);
-    state.revealTimer = null;
-    document.documentElement?.removeAttribute(REVEAL_ATTR);
+  function closeOpenCdkOverlay() {
+    const container = document.querySelector('.cdk-overlay-container');
+    if (!container) return;
+    const hasMenuOrDialog = [...container.querySelectorAll('.cdk-overlay-pane')].some(
+      (p) => p.childElementCount > 0 && !p.querySelector('mat-tooltip-component')
+    );
+    if (!hasMenuOrDialog) return;
+    const backdrop = container.querySelector('.cdk-overlay-backdrop');
+    if (backdrop) backdrop.click();
+    else dispatchEscape();
   }
 
   function openNativeControlWithRevealFallback(ctrl, revealType) {
     if (!ctrl || !isElementUsable(ctrl)) return;
     if (revealType === 'model') {
-      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay()) {
+      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
         closeOpenModelPicker();
         syncTopbarAndPopover();
         return;
@@ -2306,14 +2666,19 @@
     state.revealTimer = setTimeout(() => {
       state.revealTimer = null;
       if (!state.active) return;
-      if (!hasOpenCdkOverlay()) {
+      const shouldReveal = revealType === 'model' ? !hasOpenModelOverlay() : !hasOpenCdkOverlay();
+      if (shouldReveal) {
+        if (revealType === 'model') state.modelRevealOpenedAt = performance.now();
         document.documentElement?.setAttribute(REVEAL_ATTR, revealType);
       }
       syncTopbarAndPopover();
-    }, 80);
+    }, 120);
   }
 
   function processThinkingBlocks() {
+    for (const block of state.autoCollapsedThoughts) {
+      if (!block?.isConnected) state.autoCollapsedThoughts.delete(block);
+    }
     for (const block of document.querySelectorAll('model-thoughts, ms-thought-chunk, ms-agent-activity-steps')) {
       if (state.autoCollapsedThoughts.has(block) || state.userExpandedThoughts.has(block)) continue;
       const expandHeader = block.querySelector('mat-expansion-panel-header[aria-expanded="true"], button[aria-expanded="true"], .natural-trace [aria-expanded="true"]');
@@ -2326,9 +2691,18 @@
     }
   }
 
+  function restoreThinkingBlocks() {
+    for (const block of state.autoCollapsedThoughts) {
+      if (!block?.isConnected || state.userExpandedThoughts.has(block)) continue;
+      const collapsedHeader = block.querySelector('mat-expansion-panel-header[aria-expanded="false"], button[aria-expanded="false"], .natural-trace [aria-expanded="false"]');
+      if (collapsedHeader) collapsedHeader.click();
+    }
+    state.autoCollapsedThoughts.clear();
+  }
+
   function processTurnActionLabels() {
     const items = document.querySelectorAll(
-      '.actions.hover-or-edit button, ms-chat-turn-options button, .cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]'
+      '.actions.hover-or-edit button, .actions-container button, ms-chat-turn-options button, .cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]'
     );
     for (const item of items) {
       const cleanTxt = getNonIconText(item).toLowerCase();
@@ -2408,11 +2782,30 @@
     if (!state.active) return;
     for (const elNode of document.querySelectorAll('ms-prompt-box textarea, ms-prompt-input-wrapper textarea, textarea[formcontrolname="promptText"]')) {
       if (elNode.value !== '') continue;
+      if (!state.origPromptStyles.has(elNode)) {
+        state.origPromptStyles.set(elNode, {
+          height: elNode.style.getPropertyValue('height'),
+          prio: elNode.style.getPropertyPriority('height')
+        });
+      }
       const h = parseFloat(elNode.style.height);
       const minH = parseFloat(elNode.style.minHeight) || 21;
-      if (!Number.isNaN(h) && h > minH + 4) elNode.style.height = elNode.style.minHeight || 'auto';
+      if (!Number.isNaN(h) && h > minH + 4) {
+        elNode.style.height = elNode.style.minHeight || 'auto';
+      }
     }
   }
+
+  function restorePromptHeights() {
+    for (const [elNode, orig] of state.origPromptStyles.entries()) {
+      if (elNode?.isConnected) {
+        if (orig.height) elNode.style.setProperty('height', orig.height, orig.prio || '');
+        else elNode.style.removeProperty('height');
+      }
+    }
+    state.origPromptStyles.clear();
+  }
+
   function schedulePromptHeightReset() {
     if (!state.active) return;
     requestAnimationFrame(resetPromptHeightIfEmpty);
@@ -2510,6 +2903,7 @@
     state.newChatRetries = 0;
 
     const attemptApply = () => {
+      state.newChatTimer = null;
       if (!state.active || !isNewChatRoute()) return;
       if (document.querySelector('ms-chat-turn')) {
         state.newChatAppliedKey = sessionKey;
@@ -2538,7 +2932,7 @@
         allDone = false;
       }
 
-      if ((hasSettingsInDom && allDone) || state.newChatRetries >= 18) {
+      if ((hasSettingsInDom && allDone) || state.newChatRetries >= 26) {
         state.newChatAppliedKey = sessionKey;
         if (state.defaultSystemPrompt !== '' && !document.querySelector('ms-chat-turn')) {
           state.sessionSystemPrompt = state.defaultSystemPrompt;
@@ -2586,8 +2980,7 @@
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
-    if (className) node.className = `${UI_IGNORE_CLASS} ${className}`;
-    else node.className = UI_IGNORE_CLASS;
+    node.className = className ? `${UI_IGNORE_CLASS} ${className}` : UI_IGNORE_CLASS;
     if (text !== undefined) node.textContent = text;
     return node;
   }
@@ -2611,7 +3004,7 @@
     else location.assign(fullPath);
   }
 
-  function triggerMoreMenuItem(matchRe) {
+  function triggerMoreMenuItem(matchRe, labelFallbackRe) {
     if (!state.nativeRefs.moreBtn || state.moreMenuBusy) return;
     state.moreMenuBusy = true;
     state.nativeRefs.moreBtn.click();
@@ -2623,8 +3016,10 @@
         state.moreMenuBusy = false;
         return;
       }
-      const targetItem = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')]
-        .find((b) => matchRe.test(getLabel(b)));
+      const menuItems = [...document.querySelectorAll('.cdk-overlay-container button.mat-mdc-menu-item, .cdk-overlay-container [role="menuitem"]')];
+      const targetItem =
+        menuItems.find((b) => matchRe.test(getNonIconText(b))) ||
+        menuItems.find((b) => (labelFallbackRe || matchRe).test(getLabel(b)));
       if (targetItem) {
         targetItem.click();
         state.moreMenuBusy = false;
@@ -2638,7 +3033,7 @@
       }
       const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
-      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      else dispatchEscape();
       state.moreMenuBusy = false;
       setTimeout(syncTopbarAndPopover, 120);
     };
@@ -2663,7 +3058,10 @@
       return;
     }
     if (state.nativeRefs.moreBtn && isElementUsable(state.nativeRefs.moreBtn)) {
-      triggerMoreMenuItem(/^(?:save\b|save\s+prompt\b|save\s+changes\b|make\s+a\s+copy\b)/i);
+      triggerMoreMenuItem(
+        /^(?:save(?:\s+prompt|\s+changes)?|make\s+a\s+copy)$/i,
+        /\b(?:save\s+prompt|save\s+changes|make\s+a\s+copy)\b/i
+      );
     }
   }
 
@@ -2674,11 +3072,14 @@
       closeOpenModelPicker();
       ensureRunSettingsMounted();
       syncTopbarAndPopover();
+      if (!isNewChatRoute() && state.sysDraftHref !== location.href) {
+        readSystemPromptFromNativeSilently();
+      }
     }
-    ui.settingsPopover?.setAttribute('data-open', state.settingsOpen ? '1' : '0');
-    ui.settingsBtn?.setAttribute('data-active', state.settingsOpen ? '1' : '0');
-    ui.labelEditor?.setAttribute('data-open', '0');
-    ui.editLabelsBtn?.setAttribute('data-active', '0');
+    setAttrIfChanged(ui.settingsPopover, 'data-open', state.settingsOpen ? '1' : '0');
+    setAttrIfChanged(ui.settingsBtn, 'data-active', state.settingsOpen ? '1' : '0');
+    setAttrIfChanged(ui.labelEditor, 'data-open', '0');
+    setAttrIfChanged(ui.editLabelsBtn, 'data-active', '0');
   }
 
   function toggleLabelEditor(force) {
@@ -2688,10 +3089,10 @@
       closeOpenModelPicker();
       renderLabelEditorRows();
     }
-    ui.labelEditor?.setAttribute('data-open', state.labelEditorOpen ? '1' : '0');
-    ui.editLabelsBtn?.setAttribute('data-active', state.labelEditorOpen ? '1' : '0');
-    ui.settingsPopover?.setAttribute('data-open', '0');
-    ui.settingsBtn?.setAttribute('data-active', '0');
+    setAttrIfChanged(ui.labelEditor, 'data-open', state.labelEditorOpen ? '1' : '0');
+    setAttrIfChanged(ui.editLabelsBtn, 'data-active', state.labelEditorOpen ? '1' : '0');
+    setAttrIfChanged(ui.settingsPopover, 'data-open', '0');
+    setAttrIfChanged(ui.settingsBtn, 'data-active', '0');
   }
 
   function resetAllScriptData(skipConfirm = false) {
@@ -2729,9 +3130,10 @@
       const btn = ui.acctButtons[idx];
       if (!btn) return;
       const label = getSlotDisplayLabel(slot);
-      btn.textContent = label;
-      btn.title = `${label} (Slot ${slot}) - click to switch`;
-      btn.setAttribute('data-active', slot === activeSlot ? '1' : '0');
+      setTextIfChanged(btn, label);
+      const title = `${label} (Slot ${slot}) - click to switch`;
+      if (btn.title !== title) btn.title = title;
+      setAttrIfChanged(btn, 'data-active', slot === activeSlot ? '1' : '0');
     });
   }
 
@@ -2760,100 +3162,115 @@
     if (!state.active || !ui.topbar) return;
     findToolbarOrMenuControls();
 
+    if (
+      document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' &&
+      state.modelRevealOpenedAt > 0 &&
+      performance.now() - state.modelRevealOpenedAt > 350 &&
+      !hasOpenInlineModelPanel() &&
+      !hasOpenModelOverlay()
+    ) {
+      clearRevealMode();
+    }
+
     const inLibrary = isLibraryRoute();
     const refs = state.nativeRefs;
 
-    ui.newChatBtn?.setAttribute('data-active', isNewChatRoute() ? '1' : '0');
-    ui.libraryBtn?.setAttribute('data-active', inLibrary ? '1' : '0');
+    setAttrIfChanged(ui.newChatBtn, 'data-active', isNewChatRoute() ? '1' : '0');
+    setAttrIfChanged(ui.libraryBtn, 'data-active', inLibrary ? '1' : '0');
 
     if (ui.modelBtn) {
       if (inLibrary) {
-        ui.modelBtn.style.display = 'none';
+        setDisplayIfChanged(ui.modelBtn, 'none');
       } else {
-        ui.modelBtn.style.removeProperty('display');
+        setDisplayIfChanged(ui.modelBtn, '');
         const rawModel = extractModelDisplayName(refs.modelBtn);
-        ui.modelBtn.textContent = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''}` : 'Model';
+        const label = rawModel ? `${rawModel.slice(0, 28)}${rawModel.length > 28 ? '...' : ''}` : 'Model';
+        setTextIfChanged(ui.modelBtn, label);
         ui.modelBtn.disabled = !refs.modelBtn;
         const modelOpen = (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' && hasOpenInlineModelPanel()) || hasOpenModelOverlay();
-        ui.modelBtn.setAttribute('data-active', modelOpen ? '1' : '0');
+        setAttrIfChanged(ui.modelBtn, 'data-active', modelOpen ? '1' : '0');
       }
     }
 
     if (ui.saveBtn) {
       if (inLibrary) {
-        ui.saveBtn.style.display = 'none';
+        setDisplayIfChanged(ui.saveBtn, 'none');
       } else {
-        ui.saveBtn.style.removeProperty('display');
+        setDisplayIfChanged(ui.saveBtn, '');
         ui.saveBtn.disabled = refs.saveBtn ? !isElementUsable(refs.saveBtn) : !isElementUsable(refs.moreBtn);
       }
     }
 
     if (ui.shareBtn) {
       if (inLibrary) {
-        ui.shareBtn.style.display = 'none';
+        setDisplayIfChanged(ui.shareBtn, 'none');
       } else {
-        ui.shareBtn.style.removeProperty('display');
+        setDisplayIfChanged(ui.shareBtn, '');
         ui.shareBtn.disabled = !isElementUsable(refs.shareBtn);
       }
     }
 
     if (ui.rawBtn) {
       if (inLibrary) {
-        ui.rawBtn.style.display = 'none';
+        setDisplayIfChanged(ui.rawBtn, 'none');
       } else {
-        ui.rawBtn.style.removeProperty('display');
+        setDisplayIfChanged(ui.rawBtn, '');
         const rawActive = refs.rawBtn?.getAttribute('aria-pressed') === 'true' || refs.rawBtn?.getAttribute('aria-checked') === 'true';
-        ui.rawBtn.setAttribute('data-active', rawActive ? '1' : '0');
+        setAttrIfChanged(ui.rawBtn, 'data-active', rawActive ? '1' : '0');
         ui.rawBtn.disabled = !(refs.rawBtn || refs.moreBtn);
       }
     }
 
     if (ui.tokenPill) {
       if (inLibrary) {
-        ui.tokenPill.style.display = 'none';
+        setDisplayIfChanged(ui.tokenPill, 'none');
       } else {
         const tokText = refs.tokenEl ? refs.tokenEl.textContent.replace(/\s+/g, ' ').trim() : '';
-        ui.tokenPill.style.removeProperty('display');
-        ui.tokenPill.textContent = tokText || '—';
+        setDisplayIfChanged(ui.tokenPill, '');
+        setTextIfChanged(ui.tokenPill, tokText || '—');
       }
     }
 
     if (ui.settingsBtn) {
-      ui.settingsBtn.style.display = inLibrary ? 'none' : '';
+      setDisplayIfChanged(ui.settingsBtn, inLibrary ? 'none' : '');
     }
 
-    ui.keepChatBtn?.setAttribute('data-active', state.prefs.keepChat ? '1' : '0');
+    setAttrIfChanged(ui.keepChatBtn, 'data-active', state.prefs.keepChat ? '1' : '0');
 
     if (state.settingsOpen && !inLibrary) {
       if (ui.sysPromptTa && document.activeElement !== ui.sysPromptTa && !state.sysSyncRunning && !state.sysSyncDebounceTimer) {
         if (state.sysDraftHref === location.href && state.sessionSystemPrompt !== null) {
-          ui.sysPromptTa.value = state.sessionSystemPrompt;
+          if (ui.sysPromptTa.value !== state.sessionSystemPrompt) ui.sysPromptTa.value = state.sessionSystemPrompt;
         } else if (refs.sysPromptTa) {
-          ui.sysPromptTa.value = refs.sysPromptTa.value;
+          if (ui.sysPromptTa.value !== refs.sysPromptTa.value) ui.sysPromptTa.value = refs.sysPromptTa.value;
         } else {
-          ui.sysPromptTa.value = isNewChatRoute() ? state.defaultSystemPrompt : '';
+          const fallback = isNewChatRoute() ? state.defaultSystemPrompt : '';
+          if (ui.sysPromptTa.value !== fallback) ui.sysPromptTa.value = fallback;
         }
       }
       if (ui.sysStatusEl) {
-        ui.sysStatusEl.textContent = state.defaultSystemPrompt
-          ? `Default saved (${state.defaultSystemPrompt.length} chars)`
-          : 'No saved default';
+        setTextIfChanged(
+          ui.sysStatusEl,
+          state.defaultSystemPrompt
+            ? `Default saved (${state.defaultSystemPrompt.length} chars)`
+            : 'No saved default'
+        );
       }
       if (ui.thinkingBtn) {
         const thinkText = getThinkingDisplayText(refs.thinkingSelect);
-        ui.thinkingBtn.textContent = thinkText || 'Native Default';
+        setTextIfChanged(ui.thinkingBtn, thinkText || 'Native Default');
         ui.thinkingBtn.disabled = !refs.thinkingSelect;
       }
       if (ui.groundingToggleBtn) {
         const on = isSwitchChecked(refs.groundingBtn);
-        ui.groundingToggleBtn.textContent = on ? 'ON' : 'OFF';
-        ui.groundingToggleBtn.setAttribute('data-active', on ? '1' : '0');
+        setTextIfChanged(ui.groundingToggleBtn, on === null ? '—' : (on ? 'ON' : 'OFF'));
+        setAttrIfChanged(ui.groundingToggleBtn, 'data-active', on ? '1' : '0');
         ui.groundingToggleBtn.disabled = !refs.groundingBtn;
       }
       if (ui.urlContextToggleBtn) {
         const on = isSwitchChecked(refs.urlContextBtn);
-        ui.urlContextToggleBtn.textContent = on ? 'ON' : 'OFF';
-        ui.urlContextToggleBtn.setAttribute('data-active', on ? '1' : '0');
+        setTextIfChanged(ui.urlContextToggleBtn, on === null ? '—' : (on ? 'ON' : 'OFF'));
+        setAttrIfChanged(ui.urlContextToggleBtn, 'data-active', on ? '1' : '0');
         ui.urlContextToggleBtn.disabled = !refs.urlContextBtn;
       }
     }
@@ -2868,7 +3285,7 @@
     topbar.id = UI_IDS.TOPBAR;
     ui.topbar = topbar;
 
-    const leftGroup = el('div', 'ais-group');
+    const leftGroup = el('div', 'ais-group ais-group-left');
     ui.newChatBtn = makeButton('New Chat', () => triggerSpaNav('/prompts/new_chat'));
     ui.libraryBtn = makeButton('Library', () => triggerSpaNav('/library'));
     ui.modelBtn = makeButton('Model', () => {
@@ -2899,7 +3316,7 @@
       ui.tokenPill
     );
 
-    const rightGroup = el('div', 'ais-group');
+    const rightGroup = el('div', 'ais-group ais-group-right');
     ui.keepChatBtn = makeButton('Keep chat', () => {
       state.prefs.keepChat = !state.prefs.keepChat;
       gmSet(STORAGE_KEYS.PREFS, state.prefs);
@@ -3051,12 +3468,17 @@
     for (const id of Object.values(UI_IDS)) {
       document.getElementById(id)?.remove();
     }
-    ui.topbar = null;
-    ui.settingsPopover = null;
-    ui.labelEditor = null;
+    for (const k of Object.keys(ui)) ui[k] = null;
     ui.acctButtons = [];
     state.settingsOpen = false;
     state.labelEditorOpen = false;
+  }
+
+  function syncRouteAttribute() {
+    const html = document.documentElement;
+    if (!html) return;
+    setAttrIfChanged(html, ROUTE_ATTR, isLibraryRoute() ? 'library' : 'prompts');
+    syncLibraryFlexAncestors();
   }
 
   function scheduleUiSync() {
@@ -3066,6 +3488,7 @@
       state.syncScheduled = false;
       state.syncRafId = null;
       if (!state.active) return;
+      syncRouteAttribute();
       buildTopbarAndPopovers();
       detectNativeLeftNavbar();
       detectNativePromptToolbar();
@@ -3074,8 +3497,12 @@
       processThinkingBlocks();
       processTurnActionLabels();
       tryCaptureActiveAccountLabel();
+      if (document.documentElement?.getAttribute(REVEAL_ATTR) === 'model') updateModelAnchorVar();
       syncTopbarAndPopover();
       syncAllTurnEditors();
+      if (isNewChatRoute() && state.newChatAppliedKey !== `${location.pathname}${location.search}` && !state.newChatTimer) {
+        scheduleNewChatDefaults();
+      }
     });
   }
 
@@ -3094,22 +3521,25 @@
       }
     }
     for (const elNode of document.querySelectorAll(
-      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}]`
+      `[${SCOPE_ATTR}], [${BOOT_ATTR}], [${ROUTE_ATTR}], [${REVEAL_ATTR}], [${SYS_SYNC_ATTR}], [${NATIVE_NAV_ATTR}], [${NATIVE_TOOLBAR_ATTR}], [${ZERO_STATE_ATTR}], [${STRAY_ARROW_ATTR}], [${LIBRARY_FLEX_ATTR}]`
     )) {
       elNode.removeAttribute(SCOPE_ATTR);
       elNode.removeAttribute(BOOT_ATTR);
+      elNode.removeAttribute(ROUTE_ATTR);
       elNode.removeAttribute(REVEAL_ATTR);
       elNode.removeAttribute(SYS_SYNC_ATTR);
       elNode.removeAttribute(NATIVE_NAV_ATTR);
       elNode.removeAttribute(NATIVE_TOOLBAR_ATTR);
       elNode.removeAttribute(ZERO_STATE_ATTR);
       elNode.removeAttribute(STRAY_ARROW_ATTR);
+      elNode.removeAttribute(LIBRARY_FLEX_ATTR);
     }
   }
 
   function activateScope() {
     if (state.active) return;
     state.active = true;
+    syncRouteAttribute();
     document.documentElement?.setAttribute(SCOPE_ATTR, '1');
     document.documentElement?.setAttribute(BOOT_ATTR, '1');
     clearTimeout(state.bootTimer);
@@ -3128,7 +3558,16 @@
 
   function deactivateScope() {
     if (!state.active) return;
+    closeOpenModelPicker();
+    if (state.sysDrawerTa) closeNativeSystemInstructionsDrawer(state.sysDrawerTa);
+    closeOpenCdkOverlay();
+    if (state.runSettingsOpenedByScript) {
+      const closeRunBtn = document.querySelector('ms-run-settings button[aria-label="Close run settings panel"], ms-run-settings button[aria-label*="close run settings" i]');
+      if (closeRunBtn && isElementUsable(closeRunBtn)) closeRunBtn.click();
+    }
+
     state.active = false;
+    state.sysSyncToken += 1;
     clearBootMask();
     clearRevealMode();
     clearTimeout(state.newChatTimer);
@@ -3140,8 +3579,10 @@
     state.sysSyncDebounceTimer = null;
     state.sysSyncPending = null;
     state.sysSyncRunning = false;
+    state.sysDrawerTa = null;
     state.sessionSystemPrompt = null;
     state.sysDraftHref = '';
+    state.runSettingsOpenedByScript = false;
     clearTimeout(heightResetTimer);
     heightResetTimer = null;
     if (state.syncRafId !== null) cancelAnimationFrame(state.syncRafId);
@@ -3153,7 +3594,9 @@
     clearAllAisAttributes();
     destroyCustomUi();
     restoreTurnActionLabels();
+    restoreThinkingBlocks();
     revertAllTurnEditors();
+    restorePromptHeights();
     revertAllBidiAndFonts();
 
     for (const k of Object.keys(state.nativeRefs)) {
@@ -3163,17 +3606,26 @@
 
   function handleRouteChange() {
     state.lastHref = location.href;
-    clearRevealMode();
+    closeOpenModelPicker();
+    if (state.sysDrawerTa) closeNativeSystemInstructionsDrawer(state.sysDrawerTa);
+    closeOpenCdkOverlay();
     clearTimeout(state.sysSyncDebounceTimer);
     state.sysSyncDebounceTimer = null;
+    state.sysSyncToken += 1;
+    state.sysSyncPending = null;
+    state.sysDrawerTa = null;
     state.sessionSystemPrompt = null;
     state.sysDraftHref = '';
+    state.newChatAppliedKey = '';
+    if (state.settingsOpen) toggleSettingsPopover(false);
+    if (state.labelEditorOpen) toggleLabelEditor(false);
+
     const shouldBeActive = isScopedRoute(location.pathname);
     if (shouldBeActive) {
       if (!state.active) activateScope();
+      syncRouteAttribute();
       state.accountCaptureDoneForHref = '';
       if (isNewChatRoute(location.pathname)) scheduleNewChatDefaults();
-      else state.newChatAppliedKey = '';
       scheduleUiSync();
     } else {
       deactivateScope();
@@ -3196,7 +3648,12 @@
       if (!state.active) return;
 
       let needUiSync = false;
+      let overlayMutated = false;
       for (const m of mutations) {
+        if (isOurUi(m.target)) continue;
+        if (m.target?.nodeType === 1 && m.target.closest('.cdk-overlay-container')) {
+          overlayMutated = true;
+        }
         if (m.type === 'characterData') {
           queueAndSettle(m.target.parentElement);
         } else if (m.type === 'attributes') {
@@ -3209,6 +3666,9 @@
           needUiSync = true;
           queueAndSettle(m.target);
           for (const added of m.addedNodes) {
+            if (added.nodeType === 1 && (added.matches('.cdk-overlay-container, .cdk-overlay-pane, [role="menu"]') || added.querySelector?.('[role="menuitem"], .mat-mdc-menu-item'))) {
+              overlayMutated = true;
+            }
             if (isActiveElement(added)) {
               scanSubtree(added, false);
               scheduleSettleScan(false, added);
@@ -3216,6 +3676,7 @@
           }
         }
       }
+      if (overlayMutated) processTurnActionLabels();
       if (dirtyElements.size) scheduleFlush();
       if (needUiSync) scheduleUiSync();
     });
@@ -3251,15 +3712,16 @@
       if (
         document.documentElement?.hasAttribute(REVEAL_ATTR) &&
         !e.target.closest('ms-sliding-right-panel, ms-model-carousel, ms-model-selector, ms-model-selector-v3, ms-model-selector-two-column, ms-thinking-level-setting, ms-thinking-budget-setting, .cdk-overlay-container') &&
-        e.target !== ui.modelBtn &&
-        e.target !== ui.thinkingBtn
+        !ui.modelBtn?.contains(e.target) &&
+        !ui.thinkingBtn?.contains(e.target)
       ) {
-        clearRevealMode();
+        if (document.documentElement.getAttribute(REVEAL_ATTR) === 'model') closeOpenModelPicker();
+        else clearRevealMode();
       }
 
       if (
         document.documentElement?.getAttribute(REVEAL_ATTR) === 'model' &&
-        e.target.closest('ms-model-carousel-row button.content-button, [data-test-model-alias-line-item-detail], ms-sliding-right-panel button.back-button')
+        e.target.closest('ms-model-carousel-row button.content-button, [data-test-model-alias-line-item-detail], ms-sliding-right-panel button.back-button, ms-sliding-right-panel button[aria-label*="back" i]')
       ) {
         setTimeout(() => {
           clearRevealMode();
@@ -3267,10 +3729,10 @@
         }, 140);
       }
 
-      if (state.settingsOpen && !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}`) && e.target !== ui.settingsBtn) {
+      if (state.settingsOpen && !e.target.closest(`#${UI_IDS.SETTINGS_POPOVER}`) && !ui.settingsBtn?.contains(e.target)) {
         toggleSettingsPopover(false);
       }
-      if (state.labelEditorOpen && !e.target.closest(`#${UI_IDS.LABEL_EDITOR}`) && e.target !== ui.editLabelsBtn) {
+      if (state.labelEditorOpen && !e.target.closest(`#${UI_IDS.LABEL_EDITOR}`) && !ui.editLabelsBtn?.contains(e.target)) {
         toggleLabelEditor(false);
       }
 
@@ -3308,7 +3770,9 @@
     document.addEventListener('keydown', (e) => {
       if (!state.active) return;
       if (e.key === 'Escape') {
-        if (document.documentElement?.hasAttribute(REVEAL_ATTR) || hasOpenModelOverlay()) closeOpenModelPicker();
+        if (document.documentElement?.hasAttribute(REVEAL_ATTR) || hasOpenModelOverlay() || hasOpenInlineModelPanel()) {
+          closeOpenModelPicker();
+        }
         if (state.settingsOpen) toggleSettingsPopover(false);
         if (state.labelEditorOpen) toggleLabelEditor(false);
         return;
