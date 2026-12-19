@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto RTL/LTR BiDi, Vazirmatn & AI Studio UI Fixes
 // @namespace    bidi-auto-direction-fix
-// @version      4.1.1
+// @version      4.1.2
 // @description  First-strong-letter BiDi directionality, lazy Vazirmatn font strictly for Persian text, Tencent AI Studio & DeepSeek support, and Google AI Studio lag-fix CSS, full-height inline turn editor, Run settings guard, and new-chat defaults persistence.
 // @match        https://aistudio.google.com/*
 // @match        https://gemini.google.com/*
@@ -22,6 +22,13 @@
 (function () {
   'use strict';
 
+  const SCRIPT_VERSION = '4.1.2';
+  const LOG_PREFIX = '[BiDi/AIStudio]';
+  // Set true to trace high-frequency DOM/BiDi/editor operations, or set:
+  // localStorage.setItem('bidi_aistudio_debug_verbose', '1')
+  const DEBUG_VERBOSE = false;
+  const DEBUG_VERBOSE_STORAGE_KEY = 'bidi_aistudio_debug_verbose';
+
   const IS_AISTUDIO = location.hostname === 'aistudio.google.com';
   const IS_TENCENT_AISTUDIO = location.hostname === 'aistudio.tencent.ai';
   const IS_DEEPSEEK = location.hostname === 'chat.deepseek.com';
@@ -33,6 +40,15 @@
   const AISTUDIO_DEFAULTS_CONFIG = {
     storeKey: 'aistudio_new_chat_defaults_v1',
     applyDelayMs: 650,
+    readyTimeoutMs: 25000,
+    existingPanelWaitMs: 2500,
+    toggleBtnWaitMs: 8000,
+    panelOpenWaitMs: 8000,
+    emptyDefaultsMaxRetries: 3,
+    emptyDefaultsRetryDelayMs: 500,
+    maxApplyRetries: 2,
+    applyRetryDelayMs: 1000,
+    rescheduleDelayMs: 150,
     captureCooldownMs: 450,
     sysInstrDebounceMs: 350,
     selectors: {
@@ -54,6 +70,54 @@
     },
     skipToolRe: /\b(structured\s*outputs?|function\s*calling)\b/i
   };
+
+  let verboseFromStorage = false;
+  const logThrottleTimestamps = new Map();
+
+  function refreshVerboseFlag() {
+    try {
+      const val = window.localStorage?.getItem(DEBUG_VERBOSE_STORAGE_KEY);
+      verboseFromStorage = val === '1' || val === 'true';
+    } catch {
+      verboseFromStorage = false;
+    }
+  }
+
+  function isVerboseEnabled() {
+    return DEBUG_VERBOSE || verboseFromStorage;
+  }
+
+  function formatError(err) {
+    if (!err) return String(err);
+    if (err instanceof Error) return err.message || err.name;
+    return String(err);
+  }
+
+  function shouldLogThrottled(key, cooldownMs = 5000) {
+    const now = performance.now();
+    const prev = logThrottleTimestamps.get(key) || 0;
+    if (now - prev < cooldownMs) return false;
+    logThrottleTimestamps.set(key, now);
+    return true;
+  }
+
+  function logInfo(scope, message, data) {
+    if (data !== undefined) console.info(`${LOG_PREFIX} [${scope}] ${message}`, data);
+    else console.info(`${LOG_PREFIX} [${scope}] ${message}`);
+  }
+
+  function logWarn(scope, message, data) {
+    if (data !== undefined) console.warn(`${LOG_PREFIX} [${scope}] ${message}`, data);
+    else console.warn(`${LOG_PREFIX} [${scope}] ${message}`);
+  }
+
+  function logVerbose(scope, message, data) {
+    if (!isVerboseEnabled()) return;
+    if (data !== undefined) console.info(`${LOG_PREFIX} [verbose:${scope}] ${message}`, data);
+    else console.info(`${LOG_PREFIX} [verbose:${scope}] ${message}`);
+  }
+
+  refreshVerboseFlag();
 
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const hasExportFn = typeof exportFunction === 'function';
@@ -182,6 +246,7 @@
 
   const observedRoots = new Set();
   const flipTracker = new WeakMap();
+  const loggedFlipGuards = new WeakSet();
   const styledByScript = new WeakSet();
   const preservedInsets = new WeakSet();
   const dirtyElements = new Set();
@@ -212,9 +277,23 @@
   const isActiveElement = (el) => el?.nodeType === 1 && !el.closest(IGNORED_SELECTOR);
   const getIconText = (btn) => btn.querySelector(ICON_SELECTOR)?.textContent.trim().toLowerCase() || '';
 
-  const getUrlPath = (urlStr) => {
-    try { return new URL(urlStr, location.origin).pathname; } catch { return location.pathname; }
+  const describeEl = (el) => {
+    if (!el || el.nodeType !== 1) return String(el);
+    const role = el.getAttribute('role');
+    return role ? `${el.tagName.toLowerCase()}[role=${role}]` : el.tagName.toLowerCase();
   };
+
+  const getUrlPath = (urlStr) => {
+    try {
+      return new URL(urlStr, location.origin).pathname;
+    } catch (err) {
+      if (shouldLogThrottled('url-parse-err', 10000)) {
+        logWarn('url', 'Failed to parse URL; falling back to location.pathname', { urlStr, error: formatError(err) });
+      }
+      return location.pathname;
+    }
+  };
+
   const isUnsavedAiStudioUrl = (urlStr) => /^(?:\/(?:u\/\d+\/)?|\/(?:u\/\d+\/)?(?:app\/)?prompts\/?|.*\/prompts\/new_chat(?:\/.*)?)$/i.test(getUrlPath(urlStr));
   const isSavedAiStudioUrl = (urlStr) => /\/prompts\/(?!new_chat(?:\/|$))[^/?#]+/i.test(getUrlPath(urlStr));
 
@@ -256,30 +335,61 @@
     if (!root || !cssText) return;
     const isDoc = root instanceof Document;
     const target = isDoc ? (root.head || root.documentElement) : root;
-    if (!target) return;
+    if (!target) {
+      if (shouldLogThrottled(`style-no-target:${id}`, 10000)) {
+        logWarn('styles', `No mount target available for style #${id}`);
+      }
+      return;
+    }
     let style = isDoc ? root.getElementById(id) : root.querySelector(`#${id}`);
     if (!style) {
       style = document.createElement('style');
       style.id = id;
       style.textContent = cssText;
       target.appendChild(style);
+      logVerbose('styles', `Inserted style #${id}`, { isDoc });
     } else if (isDoc && root.head && style.parentElement !== root.head) {
       root.head.appendChild(style);
+      logVerbose('styles', `Moved style #${id} into <head>`);
     }
     if (style.sheet) style.sheet.disabled = false;
-    if (isDoc && root.head && style.isConnected && !style.sheet && !gmInjectedStyles.has(id) && typeof GM_addStyle === 'function') {
-      GM_addStyle(cssText);
-      gmInjectedStyles.add(id);
+    if (isDoc && root.head && style.isConnected && !style.sheet && !gmInjectedStyles.has(id)) {
+      if (typeof GM_addStyle === 'function') {
+        GM_addStyle(cssText);
+        gmInjectedStyles.add(id);
+        logInfo('styles', `Style #${id} lacked a CSSStyleSheet (likely CSP); applied GM_addStyle fallback`);
+      } else {
+        logWarn('styles', `Style #${id} lacked a CSSStyleSheet and GM_addStyle is unavailable`);
+      }
     }
   }
 
   function injectRootStyles(root) {
-    try { upsertStyle(root, STYLE_ID, CSS_RULES); } catch {}
+    const scopeLabel = root === document ? 'document' : 'shadowRoot';
+    try {
+      upsertStyle(root, STYLE_ID, CSS_RULES);
+    } catch (err) {
+      if (shouldLogThrottled(`inject-style:${STYLE_ID}:${scopeLabel}`, 10000)) {
+        logWarn('styles', `Failed to inject ${STYLE_ID} into ${scopeLabel}`, formatError(err));
+      }
+    }
     if (IS_AISTUDIO && root === document) {
-      try { upsertStyle(root, AISTUDIO_STYLE_ID, AISTUDIO_CSS_RULES); } catch {}
+      try {
+        upsertStyle(root, AISTUDIO_STYLE_ID, AISTUDIO_CSS_RULES);
+      } catch (err) {
+        if (shouldLogThrottled(`inject-style:${AISTUDIO_STYLE_ID}`, 10000)) {
+          logWarn('styles', `Failed to inject ${AISTUDIO_STYLE_ID}`, formatError(err));
+        }
+      }
     }
     if (fontFallbackCss) {
-      try { upsertStyle(root, FONT_STYLE_ID, fontFallbackCss); } catch {}
+      try {
+        upsertStyle(root, FONT_STYLE_ID, fontFallbackCss);
+      } catch (err) {
+        if (shouldLogThrottled(`inject-style:${FONT_STYLE_ID}:${scopeLabel}`, 10000)) {
+          logWarn('styles', `Failed to inject ${FONT_STYLE_ID} into ${scopeLabel}`, formatError(err));
+        }
+      }
     }
   }
 
@@ -294,7 +404,9 @@
         upsertStyle(root, FONT_STYLE_ID, css);
         anySucceeded = true;
         if (root === document) docSucceeded = true;
-      } catch {}
+      } catch (err) {
+        logWarn('font', 'Failed injecting base64 @font-face into observed root', formatError(err));
+      }
     }
     if (!requiresDoc) {
       try {
@@ -303,7 +415,9 @@
           docSucceeded = true;
           anySucceeded = true;
         }
-      } catch {}
+      } catch (err) {
+        logWarn('font', 'Failed injecting base64 @font-face into document', formatError(err));
+      }
     }
     return requiresDoc ? docSucceeded : (docSucceeded || anySucceeded);
   }
@@ -328,12 +442,14 @@
     if (fontLoadPromise) return fontLoadPromise;
     if (performance.now() < fontNextRetryAt) return Promise.resolve();
 
+    logInfo('font', 'Starting lazy Vazirmatn load');
     fontLoadPromise = (async () => {
       for (const url of VAZIR_FONT_URLS) {
         try {
           const buffer = await fetchArrayBuffer(url);
           const bytes = new Uint8Array(buffer);
           if (bytes.length < 4 || bytes[0] !== 0x77 || bytes[1] !== 0x4F || bytes[2] !== 0x46 || bytes[3] !== 0x32) {
+            logWarn('font', 'Fetched font did not have valid WOFF2 header; trying next URL', { url, byteLength: bytes.length });
             continue;
           }
           try {
@@ -347,8 +463,10 @@
             const loaded = await face.load();
             document.fonts.add(loaded);
             fontLoadedFace = loaded;
+            logInfo('font', 'Loaded Vazirmatn via FontFace API', { url, bytes: bytes.length });
             return;
-          } catch {
+          } catch (fontFaceErr) {
+            logInfo('font', 'FontFace API failed; attempting base64 @font-face fallback', { url, error: formatError(fontFaceErr) });
             // Firefox Xray/sandbox fallback when FontFace cannot cross the userscript boundary.
             let binary = '';
             for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -366,15 +484,20 @@
             `;
             if (applyFontFallbackCss(css)) {
               fontFallbackCss = css;
+              logInfo('font', 'Loaded Vazirmatn via base64 @font-face fallback', { url, bytes: bytes.length });
               return;
             }
+            logWarn('font', 'Base64 @font-face fallback could not attach to any root', { url });
           }
-        } catch {}
+        } catch (err) {
+          logWarn('font', 'Font fetch attempt failed', { url, error: formatError(err) });
+        }
       }
     })().finally(() => {
       fontLoadPromise = null;
       if (!fontLoadedFace && !fontFallbackCss) {
         fontNextRetryAt = performance.now() + FONT_RETRY_COOLDOWN_MS;
+        logWarn('font', `All Vazirmatn font URLs failed; cooling down for ${FONT_RETRY_COOLDOWN_MS}ms`);
       }
     });
 
@@ -404,7 +527,10 @@
   function applyPersianFont(el, shouldApply) {
     const hasOverride = el.style.getPropertyValue('font-family').includes(FONT_FAMILY_NAME);
     if (!shouldApply) {
-      if (hasOverride) el.style.removeProperty('font-family');
+      if (hasOverride) {
+        el.style.removeProperty('font-family');
+        logVerbose('font', 'Removed Persian font override', { el: describeEl(el) });
+      }
       if (el.hasAttribute('data-bidi-fa')) el.removeAttribute('data-bidi-fa');
       return;
     }
@@ -414,6 +540,7 @@
     const computed = getComputedStyle(el).fontFamily;
     if (computed?.includes(FONT_FAMILY_NAME)) return;
     el.style.setProperty('font-family', `'${FONT_FAMILY_NAME}', ${computed?.trim() || 'sans-serif'}`, 'important');
+    logVerbose('font', 'Applied Persian font override', { el: describeEl(el) });
   }
 
   function isIgnoredElement(el) {
@@ -599,6 +726,11 @@
       if (child.nodeType !== 8) child.remove();
     }
     el.append(fragment);
+    logVerbose('bidi', 'Split mixed-direction lines', {
+      el: describeEl(el),
+      lineCount: lastNonEmpty - firstNonEmpty + 1,
+      fallbackDir
+    });
     return true;
   }
 
@@ -684,7 +816,10 @@
   function safeSetDir(el, targetDir, applyInlineStyles = true, allowSplit = false) {
     const current = el.getAttribute('dir');
     if (targetDir === null) {
-      if (current === 'rtl' || current === 'auto') el.removeAttribute('dir');
+      if (current === 'rtl' || current === 'auto') {
+        el.removeAttribute('dir');
+        logVerbose('bidi', 'Removed dir attribute', { el: describeEl(el), from: current });
+      }
       if (applyInlineStyles) applyDirectionStyles(el, null, false);
       return;
     }
@@ -692,12 +827,19 @@
       const now = performance.now();
       const record = flipTracker.get(el);
       if (record && now - record.ts < 500) {
-        if (record.count >= 12) return;
+        if (record.count >= 12) {
+          if (!loggedFlipGuards.has(el)) {
+            loggedFlipGuards.add(el);
+            logWarn('bidi', 'Dir flip-guard tripped; pausing updates on element', { el: describeEl(el), current, targetDir });
+          }
+          return;
+        }
         record.count += 1;
       } else {
         flipTracker.set(el, { count: 1, ts: now });
       }
       el.setAttribute('dir', targetDir);
+      logVerbose('bidi', 'Updated dir attribute', { el: describeEl(el), from: current, to: targetDir, allowSplit });
     }
     if (applyInlineStyles) applyDirectionStyles(el, targetDir, allowSplit);
   }
@@ -765,18 +907,26 @@
 
   function scanSubtree(root, allowSplit = false) {
     if (!root) return;
+    let visited = 0;
     const stack = [root];
     while (stack.length) {
       const node = stack.pop();
       if (node.nodeType === 1) {
         if (isIgnoredElement(node) || node.hasAttribute('data-bidi-line')) continue;
         processElement(node, allowSplit);
-        if (node.shadowRoot && !observedRoots.has(node.shadowRoot)) observeRoot(node.shadowRoot);
+        visited += 1;
+        if (node.shadowRoot && !observedRoots.has(node.shadowRoot)) {
+          logInfo('observer', 'Discovered new shadowRoot; attaching observer', { host: describeEl(node) });
+          observeRoot(node.shadowRoot);
+        }
         if (node.isContentEditable || node.tagName === 'PRE') continue;
       } else if (!(node instanceof ShadowRoot || node instanceof DocumentFragment)) {
         continue;
       }
       for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+    if (visited > 0) {
+      logVerbose('scan', 'Scanned subtree', { allowSplit, visited, root: root === document.body ? 'body' : describeEl(root) });
     }
   }
 
@@ -799,9 +949,11 @@
       pendingSettleFullScan = false;
       pendingSettleNodes.clear();
       if (doFull) {
+        logVerbose('scan', 'Running full settle scan', { queuedCount: nodes.length });
         if (document.body) scanSubtree(document.body, true);
         return;
       }
+      logVerbose('scan', 'Running targeted settle scan', { count: nodes.length });
       for (const node of nodes) {
         if (node.isConnected && !isIgnoredElement(node) && isActiveElement(node)) scanSubtree(node, true);
       }
@@ -815,6 +967,7 @@
       flushScheduled = false;
       const batch = [...dirtyElements];
       dirtyElements.clear();
+      logVerbose('bidi', 'Flushing dirty element batch', { count: batch.length });
       for (const el of batch) processElement(el, false);
     };
     if (document.hidden) setTimeout(flush, 50);
@@ -852,8 +1005,10 @@
   function observeRoot(root) {
     if (!root || observedRoots.has(root)) return;
     observedRoots.add(root);
+    const isDoc = root === document;
+    const isAiDoc = IS_AISTUDIO && isDoc;
+    logInfo('observer', `Observing root (${isDoc ? 'document' : 'shadowRoot'})`, { totalRoots: observedRoots.size });
     injectRootStyles(root);
-    const isAiDoc = IS_AISTUDIO && root === document;
     const queueAndSettle = (el) => {
       if (!isActiveElement(el)) return;
       queueWithAncestors(el);
@@ -895,13 +1050,21 @@
           }
         }
       }
-      if (styleRemoved) injectRootStyles(root);
+      if (styleRemoved) {
+        if (shouldLogThrottled(`style-removed:${isDoc ? 'doc' : 'shadow'}`, 2000)) {
+          logInfo('styles', `Tracked style node removed from ${isDoc ? 'document' : 'shadowRoot'}; reinjecting`);
+        }
+        injectRootStyles(root);
+      }
       if (dirtyElements.size) scheduleFlush();
       if (guardChanged) {
         aiStudioHooks.checkUrlChange?.('observer');
         aiStudioHooks.onGuard?.();
       }
       if (needEditorSync) scheduleEditorSync();
+      if (isVerboseEnabled()) {
+        logVerbose('observer', 'Processed mutation batch', { count: mutations.length, styleRemoved, guardChanged, needEditorSync });
+      }
     });
 
     observer.observe(root, {
@@ -923,8 +1086,17 @@
       if (nextUrl === lastUrl) return;
       const prevUrl = lastUrl;
       lastUrl = nextUrl;
+      const prevPath = getUrlPath(prevUrl);
+      const nextPath = getUrlPath(nextUrl);
+      const pathChanged = prevPath !== nextPath;
+      const sameUnsavedPath = !pathChanged && isUnsavedAiStudioUrl(prevUrl) && isUnsavedAiStudioUrl(nextUrl);
+      logInfo('url', 'URL changed', { source, prevUrl, nextUrl, pathChanged, sameUnsavedPath });
       for (const fn of urlChangeListeners) {
-        try { fn(prevUrl, nextUrl, source); } catch {}
+        try {
+          fn(prevUrl, nextUrl, source, { pathChanged, sameUnsavedPath });
+        } catch (err) {
+          logWarn('url', 'URL change listener threw', formatError(err));
+        }
       }
     };
 
@@ -938,9 +1110,14 @@
             notify(method);
             return res;
           }, pageHist);
+        } else {
+          logWarn('url', `history.${method} unavailable to wrap`);
         }
       }
-    } catch {}
+      logInfo('url', 'Wrapped history.pushState/replaceState');
+    } catch (err) {
+      logWarn('url', 'Failed wrapping history API; relying on observer/popstate/hashchange', formatError(err));
+    }
 
     for (const ev of ['popstate', 'hashchange']) {
       window.addEventListener(ev, () => notify(ev), true);
@@ -965,7 +1142,8 @@
     let checkScheduled = false;
     let settleDisarmTimer = null;
 
-    function disarm() {
+    function disarm(reason = 'unspecified') {
+      if (armed) logInfo('guard', 'Disarmed Run settings guard', { reason, autoCloseCount });
       armed = false;
       saveTransitionAt = 0;
       autoCloseCount = 0;
@@ -977,7 +1155,7 @@
       clearTimeout(settleDisarmTimer);
       settleDisarmTimer = setTimeout(() => {
         settleDisarmTimer = null;
-        if (armed && saveTransitionAt && !findRunSettingsPanel()) disarm();
+        if (armed && saveTransitionAt && !findRunSettingsPanel()) disarm('post-save-settled');
       }, SAVE_SETTLE_MS);
     }
 
@@ -1061,11 +1239,12 @@
     function handleUrlChange(prevUrl, nextUrl, source) {
       if (!armed) return;
       if (isUnsavedAiStudioUrl(nextUrl) || source === 'popstate' || performance.now() - lastNavClickAt < NAV_CLICK_WINDOW_MS) {
-        disarm();
+        disarm(`url-change:${source}`);
         return;
       }
       if (isUnsavedAiStudioUrl(prevUrl) && isSavedAiStudioUrl(nextUrl)) {
         saveTransitionAt = performance.now();
+        logInfo('guard', 'Detected unsaved-to-saved URL transition; watching Run settings panel', { source, nextUrl });
         schedulePostSaveDisarm();
         scheduleCheck();
       }
@@ -1077,8 +1256,12 @@
       const info = findRunSettingsPanel();
       if (!info) return;
       const now = performance.now();
-      if ((!saveTransitionAt && now - lastPossibleToggleAt < MANUAL_TOGGLE_WINDOW_MS) || autoCloseCount >= MAX_AUTO_CLOSES_PER_SAVE) {
-        disarm();
+      if (!saveTransitionAt && now - lastPossibleToggleAt < MANUAL_TOGGLE_WINDOW_MS) {
+        disarm('possible-manual-toggle');
+        return;
+      }
+      if (autoCloseCount >= MAX_AUTO_CLOSES_PER_SAVE) {
+        disarm('max-auto-closes-reached');
         return;
       }
       if (now - lastAutoCloseAt < CLOSE_RETRY_COOLDOWN_MS) {
@@ -1087,6 +1270,7 @@
       }
       lastAutoCloseAt = now;
       autoCloseCount += 1;
+      logInfo('guard', 'Auto-closing Run settings panel', { autoCloseCount, afterSave: Boolean(saveTransitionAt) });
       info.closeBtn.click();
       if (saveTransitionAt) schedulePostSaveDisarm();
     }
@@ -1106,15 +1290,19 @@
       const clickedBtn = e.target.closest('button, [role="button"]');
       if (info) {
         if (clickedBtn && (clickedBtn === info.closeBtn || info.closeBtn.contains(clickedBtn)) && isUnsavedAiStudioUrl(location.href)) {
-          disarm();
+          disarm('re-arming');
           armed = true;
+          logInfo('guard', 'Armed Run settings guard after manual close on unsaved chat');
         }
         return;
       }
       if (armed && clickedBtn) {
         const kind = getManualToggleKind(clickedBtn);
-        if (kind === 'certain') disarm();
-        else if (kind === 'possible') lastPossibleToggleAt = performance.now();
+        if (kind === 'certain') disarm('manual-toggle-click');
+        else if (kind === 'possible') {
+          lastPossibleToggleAt = performance.now();
+          logVerbose('guard', 'Recorded possible manual toggle click');
+        }
       }
     }, true);
 
@@ -1130,11 +1318,19 @@
 
     let visitSeq = 0;
     let appliedVisitSeq = 0;
+    let userAbortedVisitSeq = 0;
     let isApplying = false;
     let userTouchedPanel = false;
+    let carryOverOpenedPanel = false;
     let captureCooldownUntil = 0;
     let applyTimer = null;
+    let waitingForDomReady = false;
+    let waitingForVisibility = false;
     let activeRunToken = 0;
+    let emptyDefaultsRetries = 0;
+    let applyRetryCount = 0;
+    let lastLoggedDefaultsSig = null;
+    const activeCancelFns = new Set();
 
     let sysInstrSaveTimer = null;
     let pendingSysInstrValue = null;
@@ -1145,10 +1341,80 @@
 
     aiStudioHooks.isApplyingDefaults = () => isApplying;
 
+    const isRunCanceled = (runToken) => runToken !== activeRunToken;
+    const isPendingOrActiveForVisit = () => isApplying || applyTimer !== null || waitingForDomReady || waitingForVisibility;
+
+    function summarizeDefaults(d) {
+      return {
+        model: d.model ? (d.model.id || d.model.label || '(unnamed)') : null,
+        thinkingLevel: d.thinkingLevel || null,
+        sysInstrPresent: d.systemInstructions !== null,
+        sysInstrLength: typeof d.systemInstructions === 'string' ? d.systemInstructions.length : 0,
+        tools: d.tools || {}
+      };
+    }
+
+    function cancelActiveRun(reason) {
+      activeRunToken += 1;
+      if (activeCancelFns.size) {
+        logInfo('defaults', `Canceling ${activeCancelFns.size} active wait(s)`, { reason, activeRunToken });
+        const fns = [...activeCancelFns];
+        activeCancelFns.clear();
+        for (const fn of fns) {
+          try {
+            fn(reason);
+          } catch (err) {
+            logWarn('defaults', 'Cancel callback threw', formatError(err));
+          }
+        }
+      }
+    }
+
+    function clearPendingTimers() {
+      if (applyTimer !== null) {
+        clearTimeout(applyTimer);
+        applyTimer = null;
+      }
+    }
+
+    function abortForUserInteraction(reason) {
+      if (!isPendingOrActiveForVisit()) return;
+      logInfo('defaults', 'User interaction detected; aborting pending/active defaults apply', {
+        reason,
+        visitSeq,
+        isApplying,
+        hadTimer: applyTimer !== null,
+        waitingForDomReady,
+        waitingForVisibility
+      });
+      userTouchedPanel = true;
+      userAbortedVisitSeq = visitSeq;
+      carryOverOpenedPanel = false;
+      waitingForVisibility = false;
+      clearPendingTimers();
+      cancelActiveRun(`user:${reason}`);
+    }
+
     function loadDefaults() {
       try {
-        const raw = typeof GM_getValue === 'function' ? GM_getValue(CFG.storeKey, null) : null;
-        if (!raw || typeof raw !== 'object') return EMPTY_DEFAULTS();
+        if (typeof GM_getValue !== 'function') {
+          if (shouldLogThrottled('gm-getvalue-missing', 15000)) {
+            logWarn('defaults', 'GM_getValue unavailable; cannot load saved defaults');
+          }
+          return EMPTY_DEFAULTS();
+        }
+        const raw = GM_getValue(CFG.storeKey, null);
+        if (raw === null || raw === undefined) {
+          if (lastLoggedDefaultsSig !== 'EMPTY') {
+            lastLoggedDefaultsSig = 'EMPTY';
+            logInfo('defaults', 'Loaded defaults: none stored yet');
+          }
+          return EMPTY_DEFAULTS();
+        }
+        if (typeof raw !== 'object') {
+          logWarn('defaults', 'Stored defaults had unexpected type; ignoring', { type: typeof raw });
+          return EMPTY_DEFAULTS();
+        }
         const model = raw.model && typeof raw.model === 'object' && (raw.model.id || raw.model.label)
           ? { id: typeof raw.model.id === 'string' ? raw.model.id : '', label: typeof raw.model.label === 'string' ? raw.model.label : '' }
           : null;
@@ -1160,23 +1426,39 @@
             if (typeof v === 'boolean' && k && !CFG.skipToolRe.test(k)) tools[k] = v;
           }
         }
-        return { model, thinkingLevel, systemInstructions, tools };
-      } catch {
+        const parsed = { model, thinkingLevel, systemInstructions, tools };
+        const summary = summarizeDefaults(parsed);
+        const sig = JSON.stringify(summary);
+        if (sig !== lastLoggedDefaultsSig) {
+          lastLoggedDefaultsSig = sig;
+          logInfo('defaults', 'Loaded defaults summary', summary);
+        }
+        return parsed;
+      } catch (err) {
+        logWarn('defaults', 'GM_getValue threw while loading defaults', formatError(err));
         return EMPTY_DEFAULTS();
       }
     }
 
     function saveDefaults(next) {
       try {
-        if (typeof GM_setValue === 'function') {
-          GM_setValue(CFG.storeKey, {
-            model: next.model ? { id: next.model.id || '', label: next.model.label || '' } : null,
-            thinkingLevel: typeof next.thinkingLevel === 'string' ? next.thinkingLevel : null,
-            systemInstructions: typeof next.systemInstructions === 'string' ? next.systemInstructions : null,
-            tools: { ...(next.tools || {}) }
-          });
+        if (typeof GM_setValue !== 'function') {
+          logWarn('defaults', 'GM_setValue unavailable; cannot save defaults');
+          return;
         }
-      } catch {}
+        const payload = {
+          model: next.model ? { id: next.model.id || '', label: next.model.label || '' } : null,
+          thinkingLevel: typeof next.thinkingLevel === 'string' ? next.thinkingLevel : null,
+          systemInstructions: typeof next.systemInstructions === 'string' ? next.systemInstructions : null,
+          tools: { ...(next.tools || {}) }
+        };
+        GM_setValue(CFG.storeKey, payload);
+        const summary = summarizeDefaults(payload);
+        lastLoggedDefaultsSig = JSON.stringify(summary);
+        logInfo('defaults', 'Saved defaults summary', summary);
+      } catch (err) {
+        logWarn('defaults', 'GM_setValue threw while saving defaults', formatError(err));
+      }
     }
 
     function updateDefaults(mutator) {
@@ -1192,28 +1474,75 @@
       return !isApplying && performance.now() >= captureCooldownUntil && isUnsavedAiStudioUrl(location.href);
     }
 
-    function waitFor(fn, timeoutMs = 6000) {
+    function sleepForRun(ms, runToken, label = 'delay') {
+      if (isRunCanceled(runToken)) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          activeCancelFns.delete(onCancel);
+          resolve(ok);
+        };
+        const onCancel = (reason) => {
+          logVerbose('defaults', `Delay canceled: ${label}`, { reason, ms });
+          finish(false);
+        };
+        const timer = setTimeout(() => finish(true), ms);
+        activeCancelFns.add(onCancel);
+        if (isRunCanceled(runToken)) finish(false);
+      });
+    }
+
+    function waitFor(fn, timeoutMs = 6000, opts = {}) {
+      const { isAborted = null, label = 'condition', registerCancel = false } = opts;
+      if (isAborted?.()) {
+        logInfo('waitFor', `Skipped already-aborted wait: ${label}`);
+        return Promise.resolve(null);
+      }
+      const startedAt = performance.now();
       try {
         const nowVal = fn();
         if (nowVal) return Promise.resolve(nowVal);
-      } catch {}
+      } catch (err) {
+        logWarn('waitFor', `Initial predicate threw for "${label}"`, formatError(err));
+      }
       return new Promise((resolve) => {
         let done = false;
         let timer = null;
         let obs = null;
-        const finish = (val) => {
+        let loggedErr = false;
+        const finish = (val, reason = 'resolved') => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           obs?.disconnect();
+          if (registerCancel) activeCancelFns.delete(onCancel);
+          const elapsedMs = Math.round(performance.now() - startedAt);
+          if (reason === 'timeout') {
+            logWarn('waitFor', `Timed out after ${elapsedMs}ms: ${label}`);
+          } else if (reason === 'aborted') {
+            logInfo('waitFor', `Aborted after ${elapsedMs}ms: ${label}`);
+          } else {
+            logVerbose('waitFor', `Resolved in ${elapsedMs}ms: ${label}`);
+          }
           resolve(val || null);
         };
-        obs = new MutationObserver(() => {
+        const onCancel = () => finish(null, 'aborted');
+        const check = () => {
+          if (isAborted?.()) return finish(null, 'aborted');
           try {
             const val = fn();
-            if (val) finish(val);
-          } catch {}
-        });
+            if (val) finish(val, 'resolved');
+          } catch (err) {
+            if (!loggedErr) {
+              loggedErr = true;
+              logWarn('waitFor', `Predicate threw during wait for "${label}"`, formatError(err));
+            }
+          }
+        };
+        obs = new MutationObserver(check);
         obs.observe(document.body || document.documentElement, {
           childList: true,
           subtree: true,
@@ -1221,7 +1550,9 @@
           attributes: true,
           attributeFilter: ['aria-checked', 'aria-expanded', 'aria-hidden', 'disabled', 'class', 'style', 'inert']
         });
-        timer = setTimeout(() => finish(null), timeoutMs);
+        if (registerCancel) activeCancelFns.add(onCancel);
+        timer = setTimeout(() => finish(null, 'timeout'), timeoutMs);
+        if (isAborted?.()) finish(null, 'aborted');
       });
     }
 
@@ -1238,7 +1569,8 @@
       try {
         if (setter) setter.call(el, str);
         else el.value = str;
-      } catch {
+      } catch (err) {
+        logWarn('defaults', 'Native value setter threw; falling back to direct assignment', formatError(err));
         el.value = str;
       }
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1253,7 +1585,11 @@
 
     function writeEditorValue(el, value) {
       const str = String(value);
-      try { el.focus(); } catch {}
+      try {
+        el.focus();
+      } catch (err) {
+        logWarn('defaults', 'editor.focus() threw', formatError(err));
+      }
       if (el.tagName === 'TEXTAREA') {
         setNativeValue(el, str, HTMLTextAreaElement.prototype);
       } else if (el.isContentEditable) {
@@ -1418,6 +1754,7 @@
       if (pendingSysInstrValue === null) return;
       const val = pendingSysInstrValue;
       pendingSysInstrValue = null;
+      logInfo('capture', 'Flushing system instructions save', { length: val.length, isEmpty: val.length === 0 });
       updateDefaults((d) => { d.systemInstructions = val; });
     }
 
@@ -1446,6 +1783,11 @@
             if (token !== sysInstrWatchToken || !canCapture()) return;
             const afterText = readSystemInstructionsPreview(getRunSettingsPanel());
             if (afterText !== null && afterText !== sysInstrBaselineText) {
+              logInfo('capture', 'Detected system instructions change from preview on close', {
+                prevLength: typeof sysInstrBaselineText === 'string' ? sysInstrBaselineText.length : null,
+                nextLength: afterText.length,
+                isEmpty: afterText.length === 0
+              });
               updateDefaults((d) => { d.systemInstructions = afterText; });
             }
           }, 120);
@@ -1457,29 +1799,42 @@
       setTimeout(poll, 160);
     }
 
-    async function closeSelectOverlays() {
+    async function closeSelectOverlays(runToken = null) {
       const backdrop = document.querySelector('.cdk-overlay-backdrop');
       if (backdrop) backdrop.click();
       dispatchEscape();
-      await waitFor(() => !getVisibleSelectPanels().length, 1200);
+      const closed = await waitFor(() => !getVisibleSelectPanels().length, 1200, {
+        isAborted: runToken !== null ? () => isRunCanceled(runToken) : null,
+        registerCancel: runToken !== null,
+        label: 'close-select-overlays'
+      });
+      if (!closed && (runToken === null || !isRunCanceled(runToken))) {
+        logWarn('defaults', 'Select overlay did not close within timeout');
+      }
     }
 
-    async function closeModelPickerIfOpen() {
+    async function closeModelPickerIfOpen(runToken = null) {
       const closeBtn = document.querySelector(SEL.modelClosePanelBtn);
       if (closeBtn && isElementVisible(closeBtn)) {
         closeBtn.click();
-        await sleep(250);
+        if (runToken !== null) await sleepForRun(250, runToken, 'close-model-picker');
+        else await sleep(250);
         return;
       }
       const search = document.querySelector(SEL.modelSearchInput);
       if (search && isElementVisible(search)) {
-        await closeSelectOverlays();
+        await closeSelectOverlays(runToken);
       }
     }
 
-    async function closeSystemInstructionsEditor(editor, panel) {
+    async function closeSystemInstructionsEditor(editor, panel, runToken = null) {
       const isClosed = () => !findVisibleSystemInstructionsEditor();
       const isNotClosePanelBtn = (btn) => !/\bclose run settings\b/i.test(getAccessibleLabel(btn));
+      const waitOpts = (label) => ({
+        isAborted: runToken !== null ? () => isRunCanceled(runToken) : null,
+        registerCancel: runToken !== null,
+        label
+      });
 
       const slidingPanel = editor?.closest('ms-sliding-right-panel') || panel?.querySelector('ms-sliding-right-panel');
       if (slidingPanel) {
@@ -1492,14 +1847,14 @@
         });
         if (backBtn) {
           backBtn.click();
-          if (await waitFor(isClosed, 1800)) return;
+          if (await waitFor(isClosed, 1800, waitOpts('sysinstr-close-sliding-back'))) return;
         }
       }
 
       const subviewBack = panel?.querySelector('.overlay-header.is-subview button.back-button, .overlay-header.is-subview button');
       if (subviewBack && isElementVisible(subviewBack) && isNotClosePanelBtn(subviewBack)) {
         subviewBack.click();
-        if (await waitFor(isClosed, 1800)) return;
+        if (await waitFor(isClosed, 1800, waitOpts('sysinstr-close-subview-back'))) return;
       }
 
       const dialog = editor?.closest('mat-dialog-container, [role="dialog"]');
@@ -1508,7 +1863,7 @@
           if (!isElementVisible(btn)) continue;
           if (/^(save|done|apply|ok)$/.test(getAccessibleLabel(btn, true))) {
             btn.click();
-            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500)) return;
+            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500, waitOpts('sysinstr-close-dialog-save'))) return;
             break;
           }
         }
@@ -1516,29 +1871,48 @@
           if (!isElementVisible(btn)) continue;
           if (/\b(close|dismiss)\b/.test(getAccessibleLabel(btn)) || getIconText(btn) === 'close') {
             btn.click();
-            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500)) return;
+            if (await waitFor(() => !dialog.isConnected || !isElementVisible(dialog), 1500, waitOpts('sysinstr-close-dialog-close'))) return;
             break;
           }
         }
       }
 
       dispatchEscape();
-      await waitFor(isClosed, 1200);
+      const closed = await waitFor(isClosed, 1200, waitOpts('sysinstr-close-escape'));
+      if (!closed && (runToken === null || !isRunCanceled(runToken))) {
+        logWarn('defaults', 'System instructions editor did not confirm closed');
+      }
     }
 
-    async function openRunSettingsIfNeeded() {
+    async function openRunSettingsIfNeeded(runToken) {
+      const waitOpts = (label) => ({ isAborted: () => isRunCanceled(runToken), registerCancel: true, label });
       const existing = getRunSettingsPanel();
-      if (existing) return { panel: existing, openedByScript: false };
-      const appeared = await waitFor(() => getRunSettingsPanel(), 1400);
-      if (appeared) return { panel: appeared, openedByScript: false };
+      if (existing) {
+        logInfo('defaults', 'Run settings panel already open');
+        return { panel: existing, openedByScript: false };
+      }
+      const appeared = await waitFor(() => getRunSettingsPanel(), CFG.existingPanelWaitMs, waitOpts('existing-run-settings-panel'));
+      if (appeared) {
+        logInfo('defaults', 'Run settings panel appeared during wait');
+        return { panel: appeared, openedByScript: false };
+      }
+      if (isRunCanceled(runToken)) return { panel: null, openedByScript: false };
       const toggle = await waitFor(() => {
         const b = document.querySelector(SEL.toggleRunSettingsBtn);
         return b && isElementVisible(b) ? b : null;
-      }, 2500);
-      if (!toggle) return { panel: null, openedByScript: false };
+      }, CFG.toggleBtnWaitMs, waitOpts('toggle-run-settings-btn'));
+      if (!toggle) {
+        if (!isRunCanceled(runToken)) logWarn('defaults', 'Toggle Run settings button not found or not visible');
+        return { panel: null, openedByScript: false };
+      }
+      if (isRunCanceled(runToken)) return { panel: null, openedByScript: false };
+      logInfo('defaults', 'Clicking Run settings toggle button');
       toggle.click();
-      const opened = await waitFor(() => getRunSettingsPanel(), 5000);
-      return { panel: opened, openedByScript: Boolean(opened) };
+      const opened = await waitFor(() => getRunSettingsPanel(), CFG.panelOpenWaitMs, waitOpts('run-settings-panel-after-click'));
+      if (!opened && !isRunCanceled(runToken)) {
+        logWarn('defaults', 'Run settings panel did not open after clicking toggle');
+      }
+      return { panel: opened, openedByScript: true };
     }
 
     async function closeRunSettingsPanel(panel) {
@@ -1548,16 +1922,18 @@
         const label = getAccessibleLabel(btn);
         const icon = getIconText(btn);
         if ((/\b(close|dismiss|hide)\b/.test(label) && !/\bcode\b/.test(label)) || icon === 'close') {
+          logInfo('defaults', 'Closing Run settings panel via close button');
           btn.click();
-          const gone = await waitFor(() => !getRunSettingsPanel(), 2000);
+          const gone = await waitFor(() => !getRunSettingsPanel(), 2000, { label: 'close-run-settings-btn' });
           if (gone) return;
           break;
         }
       }
       const toggle = document.querySelector(SEL.toggleRunSettingsBtn);
       if (toggle && isElementVisible(toggle) && getRunSettingsPanel()) {
+        logInfo('defaults', 'Closing Run settings panel via toggle button fallback');
         toggle.click();
-        await waitFor(() => !getRunSettingsPanel(), 2000);
+        await waitFor(() => !getRunSettingsPanel(), 2000, { label: 'close-run-settings-toggle' });
       }
     }
 
@@ -1594,201 +1970,416 @@
 
     async function applyModel(modelDef, runToken) {
       if (!modelDef) return false;
-      const box = await waitFor(() => document.querySelector(SEL.modelSelector), 4000);
-      if (!box || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return false;
-      if (matchesModelDisplay(box, modelDef)) return false;
+      const waitOpts = (label) => ({ isAborted: () => isRunCanceled(runToken), registerCancel: true, label });
+      const box = await waitFor(() => document.querySelector(SEL.modelSelector), 4000, waitOpts('model-selector'));
+      if (!box || isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return false;
+      if (matchesModelDisplay(box, modelDef)) {
+        logInfo('defaults', 'Saved model already active', { model: modelDef.id || modelDef.label });
+        return false;
+      }
 
       const trigger = box.querySelector('button') || box;
+      logInfo('defaults', 'Opening model picker to apply saved model', { model: modelDef.id || modelDef.label });
       trigger.click();
       const search = await waitFor(() => {
         const s = document.querySelector(SEL.modelSearchInput);
         return s && isElementVisible(s) ? s : null;
-      }, 5000);
+      }, 5000, waitOpts('model-search-input'));
       if (!search) {
-        await closeModelPickerIfOpen();
-        console.info('[BiDi/AIStudio] Model search input not found; skipping saved model.');
+        if (!isRunCanceled(runToken)) {
+          await closeModelPickerIfOpen(runToken);
+          logInfo('defaults', 'Model search input not found; skipping saved model');
+        }
         return false;
       }
 
       const query = modelDef.id || modelDef.label;
       setNativeValue(search, query, HTMLInputElement.prototype);
-      let row = await waitFor(() => findModelRow(modelDef), 3500);
-      if (!row && modelDef.id && modelDef.label && modelDef.label !== query) {
+      let row = await waitFor(() => findModelRow(modelDef), 3500, waitOpts('model-row-by-id'));
+      if (!row && !isRunCanceled(runToken) && modelDef.id && modelDef.label && modelDef.label !== query) {
         setNativeValue(search, modelDef.label, HTMLInputElement.prototype);
-        row = await waitFor(() => findModelRow(modelDef), 2500);
+        row = await waitFor(() => findModelRow(modelDef), 2500, waitOpts('model-row-by-label'));
       }
       if (!row) {
-        await closeModelPickerIfOpen();
-        console.info('[BiDi/AIStudio] Saved model unavailable; skipping:', query);
+        if (!isRunCanceled(runToken)) {
+          await closeModelPickerIfOpen(runToken);
+          logInfo('defaults', 'Saved model unavailable; skipping', { query });
+        }
         return false;
       }
 
       row.click();
-      await waitFor(() => matchesModelDisplay(document.querySelector(SEL.modelSelector), modelDef), 4000);
-      await closeModelPickerIfOpen();
-      await sleep(650);
+      await waitFor(() => matchesModelDisplay(document.querySelector(SEL.modelSelector), modelDef), 4000, waitOpts('model-selection-confirmed'));
+      if (isRunCanceled(runToken)) return true;
+      await closeModelPickerIfOpen(runToken);
+      await sleepForRun(650, runToken, 'post-model-settle');
+      logInfo('defaults', 'Applied saved model', { model: modelDef.id || modelDef.label });
       return true;
     }
 
     async function applyThinkingLevel(targetLevel, panel, runToken) {
-      if (!targetLevel) return;
-      const sel = await waitFor(() => findThinkingSelect(panel || getRunSettingsPanel()), 3000);
-      if (!sel || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
-      if (sel.getAttribute('aria-disabled') === 'true' || sel.hasAttribute('disabled')) return;
+      if (!targetLevel) return false;
+      const waitOpts = (label) => ({ isAborted: () => isRunCanceled(runToken), registerCancel: true, label });
+      const sel = await waitFor(() => findThinkingSelect(panel || getRunSettingsPanel()), 3000, waitOpts('thinking-select'));
+      if (!sel || isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return false;
+      if (sel.getAttribute('aria-disabled') === 'true' || sel.hasAttribute('disabled')) {
+        logInfo('defaults', 'Thinking level selector is disabled; skipping', { targetLevel });
+        return false;
+      }
       const current = readSelectValue(sel);
-      if (current.toLowerCase() === targetLevel.toLowerCase()) return;
+      if (current.toLowerCase() === targetLevel.toLowerCase()) {
+        logInfo('defaults', 'Saved thinking level already active', { targetLevel });
+        return false;
+      }
 
-      if (getVisibleSelectPanels().length) await closeSelectOverlays();
+      if (getVisibleSelectPanels().length) await closeSelectOverlays(runToken);
+      if (isRunCanceled(runToken)) return false;
       sel.click();
       const options = await waitFor(() => {
         const panels = getVisibleSelectPanels();
         if (!panels.length) return null;
         const opts = [...panels[panels.length - 1].querySelectorAll(SEL.selectOption)];
         return opts.length ? opts : null;
-      }, 3500);
+      }, 3500, waitOpts('thinking-select-options'));
       if (!options) {
-        await closeSelectOverlays();
-        return;
+        if (!isRunCanceled(runToken)) await closeSelectOverlays(runToken);
+        return false;
       }
       const match = options.find((o) => normText(o.textContent).toLowerCase() === targetLevel.toLowerCase());
       if (!match) {
-        await closeSelectOverlays();
-        console.info('[BiDi/AIStudio] Saved thinking level unavailable; skipping:', targetLevel);
-        return;
+        if (!isRunCanceled(runToken)) {
+          await closeSelectOverlays(runToken);
+          logInfo('defaults', 'Saved thinking level unavailable; skipping', { targetLevel });
+        }
+        return false;
       }
       match.click();
-      await waitFor(() => !getVisibleSelectPanels().length, 2500);
-      await sleep(150);
+      await waitFor(() => !getVisibleSelectPanels().length, 2500, waitOpts('thinking-select-closed'));
+      await sleepForRun(150, runToken, 'post-thinking-settle');
+      logInfo('defaults', 'Applied saved thinking level', { from: current, to: targetLevel });
+      return true;
     }
 
     async function applySystemInstructions(targetText, panel, runToken) {
-      if (targetText === null || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+      if (targetText === null || isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return false;
       const scope = panel || getRunSettingsPanel() || document;
 
       // Skip opening the sliding panel if the card preview already matches exactly.
       const preview = readSystemInstructionsPreview(scope);
-      if (preview !== null && preview === targetText) return;
+      if (preview !== null && preview === targetText) {
+        logInfo('defaults', 'System instructions already match preview', { length: targetText.length });
+        return false;
+      }
 
       // If an inline editor is already open, update it directly.
       const alreadyOpen = findVisibleSystemInstructionsEditor();
       if (alreadyOpen) {
         if (readEditorValue(alreadyOpen) !== targetText) {
           writeEditorValue(alreadyOpen, targetText);
-          await sleep(180);
+          logInfo('defaults', 'Updated already-open system instructions editor', { length: targetText.length });
+          await sleepForRun(180, runToken, 'post-sysinstr-inline-write');
+          return true;
         }
-        return;
+        return false;
       }
 
       // Avoid flashing the System instructions panel on fresh chats when saved value is empty.
-      if (targetText === '' && (preview === null || preview === '')) return;
+      if (targetText === '' && (preview === null || preview === '')) {
+        logInfo('defaults', 'Skipping empty system instructions on fresh chat');
+        return false;
+      }
 
       const host = scope.querySelector('ms-system-instructions-panel') || scope.querySelector(SEL.systemInstructionsPanel);
       const triggerBtn = host?.querySelector(SEL.systemInstructionsCardBtn) || host?.querySelector('button, [role="button"]');
-      if (!triggerBtn || !isElementVisible(triggerBtn)) return;
+      if (!triggerBtn || !isElementVisible(triggerBtn)) {
+        logWarn('defaults', 'System instructions card button not found/visible; skipping');
+        return false;
+      }
 
       triggerBtn.click();
-      const editor = await waitFor(() => findVisibleSystemInstructionsEditor(), 3500);
+      const editor = await waitFor(() => findVisibleSystemInstructionsEditor(), 3500, {
+        isAborted: () => isRunCanceled(runToken),
+        registerCancel: true,
+        label: 'system-instructions-editor'
+      });
       if (!editor) {
-        console.info('[BiDi/AIStudio] System instructions editor not found; skipping.');
-        return;
+        if (!isRunCanceled(runToken)) logInfo('defaults', 'System instructions editor not found; skipping');
+        return false;
       }
 
+      let wrote = false;
       if (readEditorValue(editor) !== targetText) {
         writeEditorValue(editor, targetText);
-        await sleep(220);
+        wrote = true;
+        logInfo('defaults', 'Applied saved system instructions', { length: targetText.length, isEmpty: targetText.length === 0 });
+        await sleepForRun(220, runToken, 'post-sysinstr-write');
       }
 
-      await closeSystemInstructionsEditor(editor, panel || getRunSettingsPanel());
-      await sleep(120);
+      if (!isRunCanceled(runToken)) {
+        await closeSystemInstructionsEditor(editor, panel || getRunSettingsPanel(), runToken);
+        await sleepForRun(120, runToken, 'post-sysinstr-close');
+      }
+      return wrote;
     }
 
     async function applyTools(savedTools, panel, runToken) {
       const entries = Object.entries(savedTools || {});
-      if (!entries.length || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+      if (!entries.length || isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return false;
       const switches = getToolSwitches(panel || getRunSettingsPanel());
+      if (!switches.length) {
+        logInfo('defaults', 'No tool switches found in Run settings panel', { expectedKeys: entries.map(([k]) => k) });
+        return false;
+      }
+      let mutated = false;
       for (const { btn, key } of switches) {
-        if (runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return mutated;
         if (!Object.prototype.hasOwnProperty.call(savedTools, key)) continue;
-        if (isSwitchDisabled(btn)) continue;
+        if (isSwitchDisabled(btn)) {
+          logInfo('defaults', 'Tool switch disabled; skipping', { tool: key });
+          continue;
+        }
         const want = Boolean(savedTools[key]);
         const isOn = () => btn.getAttribute('aria-checked') === 'true';
         if (isOn() === want) continue;
         btn.click();
-        await waitFor(() => (isOn() === want ? true : null), 1500);
-        await sleep(80);
+        mutated = true;
+        await waitFor(() => (isOn() === want ? true : null), 1500, {
+          isAborted: () => isRunCanceled(runToken),
+          registerCancel: true,
+          label: `tool-toggle:${key}`
+        });
+        logInfo('defaults', 'Applied saved tool toggle', { tool: key, enabled: want });
+        await sleepForRun(80, runToken, `post-tool-toggle:${key}`);
       }
+      return mutated;
     }
 
     async function applyDefaultsForCurrentVisit(expectedVisit) {
-      if (isApplying || expectedVisit !== visitSeq || appliedVisitSeq === expectedVisit) return;
-      if (!isUnsavedAiStudioUrl(location.href)) return;
-      const defaults = loadDefaults();
-      if (!hasAnySavedDefault(defaults)) {
-        appliedVisitSeq = expectedVisit;
+      if (isApplying) {
+        logInfo('defaults', 'Run skipped because another apply is active; will reschedule when it clears', { expectedVisit, visitSeq, appliedVisitSeq });
+        return;
+      }
+      if (expectedVisit !== visitSeq) {
+        logInfo('defaults', 'Skipping stale visit', { expectedVisit, visitSeq });
+        return;
+      }
+      if (appliedVisitSeq === expectedVisit) {
+        logVerbose('defaults', 'Visit already applied', { expectedVisit });
+        return;
+      }
+      if (userAbortedVisitSeq === expectedVisit) {
+        logInfo('defaults', 'Skipping visit because user interacted first', { expectedVisit });
+        return;
+      }
+      if (!isUnsavedAiStudioUrl(location.href)) {
+        logInfo('defaults', 'Skipping apply; URL is not an unsaved AI Studio chat', { url: location.href });
+        return;
+      }
+      if (document.readyState === 'loading') {
+        scheduleVisitApply(CFG.applyDelayMs, 'await-dom-ready');
+        return;
+      }
+      if (document.visibilityState !== 'visible') {
+        if (!waitingForVisibility) {
+          waitingForVisibility = true;
+          logInfo('defaults', 'Tab is hidden; deferring defaults apply and timeout clock until visible', { expectedVisit });
+        }
         return;
       }
 
+      const defaults = loadDefaults();
+      if (!hasAnySavedDefault(defaults)) {
+        if (emptyDefaultsRetries < CFG.emptyDefaultsMaxRetries) {
+          emptyDefaultsRetries += 1;
+          logInfo('defaults', `No saved defaults found yet; retrying read (${emptyDefaultsRetries}/${CFG.emptyDefaultsMaxRetries}) in ${CFG.emptyDefaultsRetryDelayMs}ms`, { expectedVisit });
+          clearPendingTimers();
+          applyTimer = setTimeout(() => {
+            applyTimer = null;
+            applyDefaultsForCurrentVisit(expectedVisit);
+          }, CFG.emptyDefaultsRetryDelayMs);
+          return;
+        }
+        logInfo('defaults', 'No saved defaults found after retries; marking visit complete', { expectedVisit, retries: emptyDefaultsRetries });
+        appliedVisitSeq = expectedVisit;
+        emptyDefaultsRetries = 0;
+        return;
+      }
+      emptyDefaultsRetries = 0;
+
+      const startedAt = performance.now();
       const runToken = ++activeRunToken;
       isApplying = true;
       userTouchedPanel = false;
       userOpenedSysInstr = false;
       sysInstrWatchToken += 1;
-      appliedVisitSeq = expectedVisit;
-      let openedByScript = false;
+      let openedByScript = carryOverOpenedPanel;
+      carryOverOpenedPanel = false;
       let panel = null;
+      let completedCleanly = false;
+      let retryableFailure = false;
+      let failureReason = null;
+      let didMutateSettings = false;
+
+      logInfo('defaults', 'Starting defaults apply', {
+        visit: expectedVisit,
+        runToken,
+        retry: applyRetryCount,
+        carriedPanelOpen: openedByScript,
+        url: location.href
+      });
 
       try {
-        const ready = await waitFor(() => document.querySelector(`${SEL.runSettingsPanel}, ${SEL.toggleRunSettingsBtn}, ${SEL.rightSidePanel}`), 8000);
-        if (!ready || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+        const ready = await waitFor(
+          () => document.querySelector(`${SEL.runSettingsPanel}, ${SEL.toggleRunSettingsBtn}, ${SEL.rightSidePanel}`),
+          CFG.readyTimeoutMs,
+          { isAborted: () => isRunCanceled(runToken), registerCancel: true, label: 'aistudio-ui-ready' }
+        );
+        if (!ready) {
+          if (isRunCanceled(runToken)) return;
+          retryableFailure = true;
+          failureReason = 'ready-timeout';
+          return;
+        }
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
 
-        const opened = await openRunSettingsIfNeeded();
+        const opened = await openRunSettingsIfNeeded(runToken);
+        openedByScript = openedByScript || opened.openedByScript;
         panel = opened.panel;
-        openedByScript = opened.openedByScript;
-        if (!panel || runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+        if (!panel) {
+          if (isRunCanceled(runToken)) return;
+          retryableFailure = true;
+          failureReason = 'panel-open-timeout';
+          return;
+        }
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
 
-        await sleep(250);
+        if (!(await sleepForRun(250, runToken, 'post-panel-settle'))) return;
+
         if (defaults.model) {
           const changedModel = await applyModel(defaults.model, runToken);
-          if (runToken !== activeRunToken || !isUnsavedAiStudioUrl(location.href)) return;
+          if (changedModel) didMutateSettings = true;
+          if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
           if (changedModel || !getRunSettingsPanel()) {
-            const reopened = await openRunSettingsIfNeeded();
+            const reopened = await openRunSettingsIfNeeded(runToken);
             panel = reopened.panel || panel;
-            if (reopened.openedByScript) openedByScript = true;
+            openedByScript = openedByScript || reopened.openedByScript;
+            if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
           }
         }
 
-        await applyThinkingLevel(defaults.thinkingLevel, panel, runToken);
-        await applySystemInstructions(defaults.systemInstructions, panel, runToken);
-        await applyTools(defaults.tools, panel, runToken);
+        if (await applyThinkingLevel(defaults.thinkingLevel, panel, runToken)) didMutateSettings = true;
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
+
+        if (await applySystemInstructions(defaults.systemInstructions, panel, runToken)) didMutateSettings = true;
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
+
+        if (await applyTools(defaults.tools, panel, runToken)) didMutateSettings = true;
+        if (isRunCanceled(runToken) || !isUnsavedAiStudioUrl(location.href)) return;
+
+        completedCleanly = true;
+        appliedVisitSeq = expectedVisit;
+        applyRetryCount = 0;
+      } catch (err) {
+        logWarn('defaults', 'Unexpected error during defaults apply', formatError(err));
+        retryableFailure = true;
+        failureReason = 'exception';
       } finally {
-        if (openedByScript && !userTouchedPanel && isUnsavedAiStudioUrl(location.href)) {
+        let hasQueuedNewerVisit = visitSeq !== expectedVisit && isUnsavedAiStudioUrl(location.href) && userAbortedVisitSeq !== visitSeq;
+        const willRetry = retryableFailure
+          && !completedCleanly
+          && !isRunCanceled(runToken)
+          && !userTouchedPanel
+          && userAbortedVisitSeq !== expectedVisit
+          && expectedVisit === visitSeq
+          && isUnsavedAiStudioUrl(location.href)
+          && applyRetryCount < CFG.maxApplyRetries;
+
+        if ((hasQueuedNewerVisit || willRetry) && openedByScript && !userTouchedPanel && isUnsavedAiStudioUrl(location.href)) {
+          carryOverOpenedPanel = true;
+          logInfo('defaults', 'Keeping Run settings panel open for queued visit or retry', { hasQueuedNewerVisit, willRetry });
+        } else if (openedByScript && !userTouchedPanel && isUnsavedAiStudioUrl(location.href)) {
           await sleep(180);
-          const livePanel = getRunSettingsPanel();
-          if (livePanel && !userTouchedPanel) await closeRunSettingsPanel(livePanel);
+          hasQueuedNewerVisit = visitSeq !== expectedVisit && isUnsavedAiStudioUrl(location.href) && userAbortedVisitSeq !== visitSeq;
+          if (hasQueuedNewerVisit && !userTouchedPanel) {
+            carryOverOpenedPanel = true;
+            logInfo('defaults', 'Newer visit arrived during close delay; keeping Run settings panel open');
+          } else {
+            const livePanel = getRunSettingsPanel();
+            if (livePanel && !userTouchedPanel) await closeRunSettingsPanel(livePanel);
+          }
         }
+
         isApplying = false;
-        captureCooldownUntil = performance.now() + CFG.captureCooldownMs;
+        if (!userTouchedPanel && (completedCleanly || didMutateSettings)) {
+          captureCooldownUntil = performance.now() + CFG.captureCooldownMs;
+        }
+
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        logInfo('defaults', 'Finished defaults apply attempt', {
+          visit: expectedVisit,
+          runToken,
+          completedCleanly,
+          didMutateSettings,
+          canceled: isRunCanceled(runToken),
+          userTouchedPanel,
+          failureReason,
+          elapsedMs
+        });
+
+        if (visitSeq !== appliedVisitSeq && userAbortedVisitSeq !== visitSeq && isUnsavedAiStudioUrl(location.href)) {
+          if (visitSeq !== expectedVisit) {
+            if (!applyTimer && !waitingForDomReady && !waitingForVisibility) {
+              logInfo('defaults', 'Rescheduling queued newer visit now that isApplying cleared', { visitSeq, appliedVisitSeq });
+              scheduleVisitApply(CFG.rescheduleDelayMs, 'reschedule-after-release');
+            }
+          } else if (willRetry) {
+            applyRetryCount += 1;
+            logWarn('defaults', `Scheduling retry (${applyRetryCount}/${CFG.maxApplyRetries}) in ${CFG.applyRetryDelayMs}ms`, { failureReason, visit: expectedVisit });
+            scheduleVisitApply(CFG.applyRetryDelayMs, `retry:${failureReason}`);
+          } else if (retryableFailure && !completedCleanly) {
+            logWarn('defaults', 'Exhausted automatic retries; locking visit as complete', { visit: expectedVisit, failureReason, retries: applyRetryCount });
+            appliedVisitSeq = expectedVisit;
+          }
+        }
       }
     }
 
-    function scheduleVisitApply(delayMs = CFG.applyDelayMs) {
+    function scheduleVisitApply(delayMs = CFG.applyDelayMs, reason = 'scheduled') {
       if (!isUnsavedAiStudioUrl(location.href)) return;
+      if (document.readyState === 'loading') {
+        if (!waitingForDomReady) {
+          waitingForDomReady = true;
+          logInfo('defaults', 'Deferring defaults apply timer until DOMContentLoaded', { visitSeq, delayMs, reason });
+          document.addEventListener('DOMContentLoaded', () => {
+            waitingForDomReady = false;
+            if (isUnsavedAiStudioUrl(location.href) && visitSeq !== appliedVisitSeq && userAbortedVisitSeq !== visitSeq) {
+              logInfo('defaults', 'DOMContentLoaded fired; arming apply timer', { visitSeq, delayMs });
+              scheduleVisitApply(delayMs, 'dom-content-loaded');
+            }
+          }, { once: true });
+        }
+        return;
+      }
       const expectedVisit = visitSeq;
-      clearTimeout(applyTimer);
+      clearPendingTimers();
+      logVerbose('defaults', 'Scheduled apply timer', { expectedVisit, delayMs, reason });
       applyTimer = setTimeout(() => {
         applyTimer = null;
         applyDefaultsForCurrentVisit(expectedVisit);
       }, delayMs);
     }
 
-    function startNewChatVisit(delayMs = CFG.applyDelayMs) {
+    function startNewChatVisit(delayMs = CFG.applyDelayMs, reason = 'unspecified') {
       visitSeq += 1;
-      activeRunToken += 1;
+      emptyDefaultsRetries = 0;
+      applyRetryCount = 0;
+      waitingForVisibility = false;
       userOpenedSysInstr = false;
       sysInstrWatchToken += 1;
-      clearTimeout(applyTimer);
-      applyTimer = null;
-      scheduleVisitApply(delayMs);
+      clearPendingTimers();
+      cancelActiveRun(`new-visit:${reason}`);
+      logInfo('defaults', 'Started new-chat visit', { visitSeq, delayMs, reason, readyState: document.readyState, visibilityState: document.visibilityState });
+      scheduleVisitApply(delayMs, reason);
     }
 
     function watchThinkingSelectChange(sel) {
@@ -1801,6 +2392,7 @@
         const after = sel.isConnected ? readSelectValue(sel) : '';
         if (!getVisibleSelectPanels().length) {
           if (after && after !== before && canCapture()) {
+            logInfo('capture', 'Captured thinking level change', { from: before, to: after });
             updateDefaults((d) => { d.thinkingLevel = after; });
           }
           return;
@@ -1810,18 +2402,32 @@
       setTimeout(poll, 220);
     }
 
-    urlChangeListeners.add((prevUrl, nextUrl) => {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !waitingForVisibility) return;
+      waitingForVisibility = false;
+      if (isUnsavedAiStudioUrl(location.href) && visitSeq !== appliedVisitSeq && userAbortedVisitSeq !== visitSeq) {
+        logInfo('defaults', 'Tab became visible; scheduling deferred defaults apply', { visitSeq });
+        scheduleVisitApply(CFG.applyDelayMs, 'tab-visible');
+      }
+    }, true);
+
+    urlChangeListeners.add((prevUrl, nextUrl, source, meta) => {
       if (isUnsavedAiStudioUrl(prevUrl) && !isUnsavedAiStudioUrl(nextUrl)) {
         flushSystemInstructionsSave();
       }
       if (isUnsavedAiStudioUrl(nextUrl)) {
-        startNewChatVisit(CFG.applyDelayMs);
+        if (meta?.sameUnsavedPath) {
+          logInfo('defaults', 'Ignoring query/hash-only URL change on same unsaved pathname', { source, nextUrl });
+          return;
+        }
+        startNewChatVisit(CFG.applyDelayMs, `url:${source}`);
       } else {
-        activeRunToken += 1;
+        clearPendingTimers();
+        waitingForVisibility = false;
+        carryOverOpenedPanel = false;
         userOpenedSysInstr = false;
         sysInstrWatchToken += 1;
-        clearTimeout(applyTimer);
-        applyTimer = null;
+        cancelActiveRun(`left-unsaved-url:${source}`);
       }
     });
 
@@ -1833,13 +2439,15 @@
       const newChatBtn = target.closest('button, a, [role="button"]');
       if (newChatBtn && /\b(new chat|new prompt|create prompt)\b/i.test(getAccessibleLabel(newChatBtn, true)) && !newChatBtn.closest(CHAT_CONTENT_SELECTOR)) {
         flushSystemInstructionsSave();
-        startNewChatVisit(550);
+        startNewChatVisit(550, 'new-chat-click');
         return;
       }
 
-      if (isApplying && (target.closest(SEL.toggleRunSettingsBtn) || target.closest(SEL.runSettingsPanel))) {
-        userTouchedPanel = true;
-        return;
+      if (target.closest(SEL.toggleRunSettingsBtn) || target.closest(SEL.runSettingsPanel)) {
+        if (isPendingOrActiveForVisit()) {
+          abortForUserInteraction('run-settings-click');
+          return;
+        }
       }
 
       if (!canCapture()) return;
@@ -1849,6 +2457,9 @@
         if (!findVisibleSystemInstructionsEditor()) {
           userOpenedSysInstr = true;
           sysInstrBaselineText = readSystemInstructionsPreview(getRunSettingsPanel());
+          logVerbose('capture', 'User opened system instructions panel', {
+            baselineLength: typeof sysInstrBaselineText === 'string' ? sysInstrBaselineText.length : null
+          });
           watchSystemInstructionsPreviewClose();
         }
       }
@@ -1862,6 +2473,7 @@
           if (!canCapture()) return;
           const displayLabel = getModelDisplayText(document.querySelector(SEL.modelSelector)) || rowLabel;
           if (modelId || displayLabel) {
+            logInfo('capture', 'Captured model selection', { id: modelId, label: displayLabel });
             updateDefaults((d) => { d.model = { id: modelId, label: displayLabel }; });
           }
         }, 420);
@@ -1885,6 +2497,7 @@
             setTimeout(() => {
               if (!canCapture() || !sw.isConnected || isSwitchDisabled(sw)) return;
               const isOn = sw.getAttribute('aria-checked') === 'true';
+              logInfo('capture', 'Captured tool toggle', { tool: toolEntry.key, enabled: isOn });
               updateDefaults((d) => { d.tools[toolEntry.key] = isOn; });
             }, 90);
           }
@@ -1903,7 +2516,12 @@
     }, true);
 
     const onSysInstrEdit = (e) => {
-      if (!e.isTrusted || !canCapture()) return;
+      if (!e.isTrusted) return;
+      if (e.target?.nodeType === 1 && e.target.closest(PROMPT_COMPOSER_SELECTOR) && isPendingOrActiveForVisit()) {
+        abortForUserInteraction('prompt-composer-input');
+        return;
+      }
+      if (!canCapture()) return;
       const editor = getSystemInstructionsEditor(e.target);
       if (!editor) return;
       scheduleSystemInstructionsSave(readEditorValue(editor));
@@ -1913,6 +2531,10 @@
     document.addEventListener('paste', (e) => {
       if (!e.isTrusted) return;
       const target = e.target;
+      if (target?.nodeType === 1 && target.closest(PROMPT_COMPOSER_SELECTOR) && isPendingOrActiveForVisit()) {
+        abortForUserInteraction('prompt-composer-paste');
+        return;
+      }
       setTimeout(() => {
         if (!canCapture()) return;
         const editor = getSystemInstructionsEditor(target);
@@ -1929,7 +2551,9 @@
     }, true);
 
     if (isUnsavedAiStudioUrl(location.href)) {
-      startNewChatVisit(CFG.applyDelayMs);
+      startNewChatVisit(CFG.applyDelayMs, 'initial-load');
+    } else {
+      logInfo('defaults', 'Initial URL is not an unsaved AI Studio chat; skipping initial defaults apply', { url: location.href });
     }
   }
 
@@ -1938,12 +2562,17 @@
 
     function syncTurnEditorTextarea(ta) {
       if (!isTurnEditorTextarea(ta) || !ta.isConnected) return;
+      const prevHeight = ta.style.getPropertyValue('height');
       ta.style.setProperty('max-height', 'none', 'important');
       ta.style.setProperty('overflow-y', 'hidden', 'important');
       ta.style.setProperty('height', 'auto', 'important');
       const needed = Math.max(ta.scrollHeight + 8, 48);
-      ta.style.setProperty('height', `${needed}px`, 'important');
+      const nextHeight = `${needed}px`;
+      ta.style.setProperty('height', nextHeight, 'important');
       if (ta.scrollTop !== 0) ta.scrollTop = 0;
+      if (prevHeight !== nextHeight) {
+        logVerbose('editor', 'Resized inline turn textarea', { prevHeight, nextHeight, scrollHeight: ta.scrollHeight });
+      }
     }
 
     function syncAllTurnEditors() {
@@ -1974,10 +2603,37 @@
 
     if (document.body) syncAllTurnEditors();
     else document.addEventListener('DOMContentLoaded', syncAllTurnEditors, { once: true });
+    logInfo('editor', 'Initialized AI Studio inline turn editor sync');
   }
 
   function init() {
-    if (!document.documentElement) return;
+    if (!document.documentElement) {
+      logWarn('init', 'document.documentElement missing; aborting init');
+      return;
+    }
+    refreshVerboseFlag();
+    logInfo('init', `Starting v${SCRIPT_VERSION}`, {
+      host: location.hostname,
+      url: location.href,
+      readyState: document.readyState,
+      visibilityState: document.visibilityState,
+      isAiStudio: IS_AISTUDIO,
+      isReactChat: IS_REACT_CHAT,
+      verbose: isVerboseEnabled(),
+      grants: {
+        GM_getValue: typeof GM_getValue === 'function',
+        GM_setValue: typeof GM_setValue === 'function',
+        GM_xmlhttpRequest: typeof GM_xmlhttpRequest === 'function',
+        GM_addStyle: typeof GM_addStyle === 'function'
+      }
+    });
+    window.addEventListener('storage', (e) => {
+      if (e.key === DEBUG_VERBOSE_STORAGE_KEY || e.key === null) {
+        refreshVerboseFlag();
+        logInfo('init', 'Updated verbose debug flag from storage event', { verbose: isVerboseEnabled() });
+      }
+    }, true);
+
     injectRootStyles(document);
     if (IS_AISTUDIO) {
       initAiStudioUrlNotifier();
@@ -1988,7 +2644,10 @@
     observeRoot(document);
     scanSubtree(document.documentElement, true);
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', () => injectRootStyles(document), { once: true });
+      document.addEventListener('DOMContentLoaded', () => {
+        logInfo('init', 'DOMContentLoaded fired; ensuring root styles');
+        injectRootStyles(document);
+      }, { once: true });
     }
 
     document.addEventListener('change', (e) => {
@@ -2007,5 +2666,8 @@
   }
 
   if (document.documentElement) init();
-  else document.addEventListener('DOMContentLoaded', init, { once: true });
+  else {
+    logInfo('init', 'documentElement not ready at script start; waiting for DOMContentLoaded');
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  }
 })();
