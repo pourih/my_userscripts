@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio RTL & Persian Font Fix
 // @namespace    https://aistudio.google.com/
-// @version      1.0.4
-// @description  Per-block automatic RTL (dir="auto") with LTR code blocks, Persian Vazirmatn font (chat, inputs, v3 header titles & sidebar), and zero full-DOM rescanning
+// @version      1.0.7
+// @description  Per-block automatic RTL (handling ms-cmark-node wrapped ol/ul list markers) with LTR code blocks, Persian Vazirmatn font (chat, inputs, v3 header titles & sidebar), and incremental DOM updates
 // @match        https://aistudio.google.com/*
 // @grant        GM_addStyle
 // @license      MIT
@@ -34,7 +34,7 @@
             font-display: swap;
         }
 
-        /* Global UI fallback: Latin stays Inter/Roboto, any Persian text in v3 headers, titles, buttons & sidebar falls back to Vazirmatn */
+        /* Global UI fallback: Latin stays Inter/Roboto, Persian text in v3 headers, titles, buttons & sidebar uses Vazirmatn */
         body,
         h1, h2, h3, h4, h5, p, span, a, label, button, input, li, td, th {
             font-family: ${UI_PERSIAN_FALLBACK_STACK} !important;
@@ -74,6 +74,45 @@
             line-height: 1.75;
         }
 
+        /* Flip list containers, intermediate <ms-cmark-node> wrappers, and <li> items to RTL */
+        ms-cmark-node ol[dir="rtl"],
+        ms-cmark-node ul[dir="rtl"] {
+            direction: rtl !important;
+            padding-left: 0 !important;
+            padding-right: 2em !important;
+            padding-inline-start: 2em !important;
+            padding-inline-end: 0 !important;
+            text-align: right !important;
+        }
+
+        ms-cmark-node ol[dir="rtl"] ms-cmark-node,
+        ms-cmark-node ul[dir="rtl"] ms-cmark-node,
+        ms-cmark-node ol[dir="rtl"] li,
+        ms-cmark-node ul[dir="rtl"] li,
+        ms-cmark-node li[dir="rtl"] {
+            direction: rtl !important;
+            text-align: right !important;
+        }
+
+        ms-cmark-node ol[dir="ltr"],
+        ms-cmark-node ul[dir="ltr"] {
+            direction: ltr !important;
+            padding-left: 2em !important;
+            padding-right: 0 !important;
+            padding-inline-start: 2em !important;
+            padding-inline-end: 0 !important;
+            text-align: left !important;
+        }
+
+        ms-cmark-node ol[dir="ltr"] ms-cmark-node,
+        ms-cmark-node ul[dir="ltr"] ms-cmark-node,
+        ms-cmark-node ol[dir="ltr"] li,
+        ms-cmark-node ul[dir="ltr"] li,
+        ms-cmark-node li[dir="ltr"] {
+            direction: ltr !important;
+            text-align: left !important;
+        }
+
         textarea,
         input[type="text"],
         input:not([type]),
@@ -102,7 +141,7 @@
             font-family: ${MONO_FONT_STACK} !important;
         }
 
-        /* Restore Material icon fonts (must stay below global rule) */
+        /* Restore Material icon fonts */
         .material-symbols-outlined,
         .material-icons,
         .google-symbols,
@@ -117,7 +156,6 @@
 
     const PROSE_SELECTOR = [
         'ms-cmark-node p',
-        'ms-cmark-node li',
         'ms-cmark-node h1',
         'ms-cmark-node h2',
         'ms-cmark-node h3',
@@ -134,15 +172,71 @@
         '[class*="title" i]:not(mat-icon):not(.material-symbols-outlined):not(.google-symbols)'
     ].join(', ');
 
+    const LIST_SELECTOR = 'ms-cmark-node ol, ms-cmark-node ul';
     const CODE_SELECTOR = 'ms-cmark-node pre, ms-cmark-node code, ms-code-block';
+
+    const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+    const LTR_CHAR_RE = /[A-Za-z]/g;
+    const FIRST_STRONG_RE = /([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]|[A-Za-z])/;
+
+    function detectListDirection(listEl) {
+        let rtl = 0;
+        let ltr = 0;
+        let firstStrongIsRtl = null;
+
+        const walker = document.createTreeWalker(listEl, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const p = node.parentElement;
+                if (p && p.closest('pre, code, ms-code-block')) return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+
+        let n;
+        while ((n = walker.nextNode())) {
+            const s = n.nodeValue;
+            if (!s) continue;
+            if (firstStrongIsRtl === null) {
+                const first = s.match(FIRST_STRONG_RE);
+                if (first) firstStrongIsRtl = RTL_CHAR_RE.test(first[1]);
+                RTL_CHAR_RE.lastIndex = 0;
+            }
+            const r = s.match(RTL_CHAR_RE);
+            const l = s.match(LTR_CHAR_RE);
+            if (r) rtl += r.length;
+            if (l) ltr += l.length;
+        }
+
+        if (rtl === 0) return 'ltr';
+        return (firstStrongIsRtl || rtl * 3 >= ltr) ? 'rtl' : 'ltr';
+    }
+
+    function applyListDirection(listEl) {
+        const dir = detectListDirection(listEl);
+        if (listEl.getAttribute('dir') !== dir) listEl.setAttribute('dir', dir);
+
+        const items = listEl.querySelectorAll(':scope > li, :scope > ms-cmark-node, :scope > ms-cmark-node > li');
+        for (const item of items) {
+            if (item.getAttribute('dir') !== dir) {
+                item.setAttribute('dir', dir);
+            }
+        }
+    }
 
     function applyDirToSubtree(root) {
         if (!root || root.nodeType !== 1) return;
 
         if (root.matches && root.matches(CODE_SELECTOR)) {
             if (root.getAttribute('dir') !== 'ltr') root.setAttribute('dir', 'ltr');
+        } else if (root.matches && root.matches(LIST_SELECTOR)) {
+            applyListDirection(root);
         } else if (root.matches && root.matches(PROSE_SELECTOR) && !root.closest('pre, code, ms-code-block, mat-icon')) {
             if (root.getAttribute('dir') !== 'auto') root.setAttribute('dir', 'auto');
+        }
+
+        const listNodes = root.querySelectorAll(LIST_SELECTOR);
+        for (const list of listNodes) {
+            applyListDirection(list);
         }
 
         const proseNodes = root.querySelectorAll(PROSE_SELECTOR);
@@ -170,7 +264,14 @@
         const observer = new MutationObserver((mutations) => {
             for (const m of mutations) {
                 for (const node of m.addedNodes) {
-                    if (node.nodeType === 1) pendingRoots.add(node);
+                    if (node.nodeType === 1) {
+                        pendingRoots.add(node);
+                        const parentList = node.closest?.('ol, ul');
+                        if (parentList) pendingRoots.add(parentList);
+                    } else if (node.nodeType === 3) {
+                        const parentList = m.target?.closest?.('ol, ul');
+                        if (parentList) pendingRoots.add(parentList);
+                    }
                 }
             }
             if (pendingRoots.size > 0 && !rafPending) {
@@ -178,7 +279,7 @@
                 requestAnimationFrame(() => {
                     rafPending = false;
                     for (const root of pendingRoots) {
-                        applyDirToSubtree(root);
+                        if (root.isConnected) applyDirToSubtree(root);
                     }
                     pendingRoots.clear();
                 });
