@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio easy use (Patched)
 // @namespace    https://github.com/greenzorro/ai-studio-easy-use
-// @version      1.2.10-patched
-// @description  Auto-fill and lock hardcoded system prompt on Playground/New Chat, reliably auto-enable Grounding & URL Context, set prose font size, and add shortcuts
+// @version      1.2.13-patched
+// @description  Auto-fill & lock hardcoded system prompt, enable Grounding & URL Context, suppress Run Settings flash after auto-save, set prose font size, and add shortcuts
 // @author       greenzorro (patched per user spec)
 // @match        https://aistudio.google.com/*
 // @grant        none
@@ -31,11 +31,12 @@
             NAV_LIST: 'ms-nav-items-v2, ms-nav, nav',
             SYSTEM_PROMPT_BTN: 'button[aria-label="System instructions"]',
             RUN_SETTINGS_TOGGLE_BTN: 'button[aria-label*="run settings" i], button[aria-label*="settings panel" i]',
-            CLOSE_PANEL_BTN: 'button[aria-label="Close panel"], .cdk-overlay-container button[aria-label*="Close" i]',
+            CLOSE_MODAL_BTN: 'button[aria-label="Close panel"], .cdk-overlay-container button[aria-label*="Close" i]',
             NEW_CHAT_BTN: 'a[href$="/prompts/new_chat"], button[aria-label*="New chat" i]',
             SEARCH_SWITCH: 'button[role="switch"][aria-label="Grounding with Google Search"]',
             URL_CONTEXT_SWITCH: 'button[role="switch"][aria-label="Browse the url context"]',
             STYLE_ID: 'ai-studio-easy-use-font-style',
+            SUPPRESS_PANEL_STYLE_ID: 'ai-studio-easy-use-suppress-panel',
             SETTINGS_LINK_ID: 'easy-use-settings-link'
         }
     };
@@ -121,6 +122,219 @@
         }
     };
 
+    const RunSettingsPanelManager = {
+        wasNewChat: false,
+        wasOpenOnNewChat: false,
+        userClosedOnNewChat: false,
+        pendingAutoCloseUntil: 0,
+        lastAutoCloseClickAt: 0,
+        cachedOuterSelector: 'ms-run-settings, ms-right-side-panel',
+        suppressTimer: null,
+
+        isOpen() {
+            const sysBtn = document.querySelector(CONSTANTS.SELECTORS.SYSTEM_PROMPT_BTN);
+            if (sysBtn && Utils.isVisible(sysBtn)) return true;
+            const panel = document.querySelector('ms-run-settings');
+            return Boolean(panel && Utils.isVisible(panel));
+        },
+
+        cacheOuterPanelSelector() {
+            const sysBtn = document.querySelector(CONSTANTS.SELECTORS.SYSTEM_PROMPT_BTN);
+            if (!sysBtn || !Utils.isVisible(sysBtn)) return;
+
+            let curr = sysBtn;
+            let outer = null;
+            for (let depth = 0; depth < 8 && curr && curr !== document.body; depth++) {
+                const parent = curr.parentElement;
+                if (!parent || parent === document.body) break;
+                // Stop right before the shared layout container that also holds chat/prompt input
+                if (parent.querySelector('ms-chat-turn, ms-prompt-box, ms-prompt-input-wrapper')) {
+                    outer = curr;
+                    break;
+                }
+                outer = curr;
+                curr = parent;
+            }
+            if (!outer) return;
+
+            const tag = outer.tagName.toLowerCase();
+            if (tag.includes('-')) {
+                this.cachedOuterSelector = tag;
+                return;
+            }
+            const stableClasses = Array.from(outer.classList).filter(
+                (c) => c && !/^ng-|^cdk-|^mat-mdc-/.test(c)
+            );
+            if (stableClasses.length > 0) {
+                this.cachedOuterSelector = `${tag}.${stableClasses.slice(0, 2).join('.')}`;
+            }
+        },
+
+        enablePanelSuppression() {
+            if (document.getElementById(CONSTANTS.SELECTORS.SUPPRESS_PANEL_STYLE_ID)) return;
+            const style = document.createElement('style');
+            style.id = CONSTANTS.SELECTORS.SUPPRESS_PANEL_STYLE_ID;
+            style.textContent = `
+                ${this.cachedOuterSelector},
+                ms-run-settings {
+                    opacity: 0 !important;
+                    transition: none !important;
+                    pointer-events: none !important;
+                }
+            `;
+            (document.head || document.documentElement).appendChild(style);
+            clearTimeout(this.suppressTimer);
+            this.suppressTimer = setTimeout(() => this.disablePanelSuppression(), 2800);
+        },
+
+        disablePanelSuppression() {
+            clearTimeout(this.suppressTimer);
+            const el = document.getElementById(CONSTANTS.SELECTORS.SUPPRESS_PANEL_STYLE_ID);
+            if (el) el.remove();
+        },
+
+        findHeaderContainer() {
+            const candidates = document.querySelectorAll('h1, h2, h3, p, span, div');
+            for (const el of candidates) {
+                if (!Utils.isVisible(el) || el.children.length > 0) continue;
+                if ((el.textContent || '').trim() !== 'Run settings') continue;
+
+                let row = el.parentElement;
+                for (let depth = 0; depth < 4 && row && row !== document.body; depth++) {
+                    if (row.closest('.cdk-overlay-container')) break;
+                    const buttons = Array.from(row.querySelectorAll('button')).filter((b) => Utils.isVisible(b));
+                    if (buttons.length >= 1 && buttons.length <= 6 && !row.querySelector('ms-chat-turn, ms-prompt-box')) {
+                        return row;
+                    }
+                    row = row.parentElement;
+                }
+            }
+            return null;
+        },
+
+        findCloseButton() {
+            const explicit = document.querySelectorAll(
+                'button[aria-label*="close run settings" i], button[aria-label*="hide run settings" i], button[aria-label*="toggle run settings" i]'
+            );
+            for (const btn of explicit) {
+                if (Utils.isVisible(btn) && !btn.closest('.cdk-overlay-container')) return btn;
+            }
+
+            const header = this.findHeaderContainer();
+            if (header) {
+                const buttons = Array.from(header.querySelectorAll('button')).filter((b) => Utils.isVisible(b));
+                for (const btn of buttons) {
+                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    const text = (btn.textContent || '').trim().toLowerCase();
+                    if (/close|hide|collapse|dismiss/.test(aria) || text === 'close') {
+                        return btn;
+                    }
+                }
+                if (buttons.length >= 2) {
+                    const last = buttons[buttons.length - 1];
+                    const lastText = (last.textContent || '').trim().toLowerCase();
+                    if (!/get code|system instructions/.test(lastText)) {
+                        return last;
+                    }
+                }
+            }
+
+            const fallback = document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
+            return fallback && Utils.isVisible(fallback) ? fallback : null;
+        },
+
+        closeIfOpen() {
+            if (!this.isOpen()) return false;
+            const btn = this.findCloseButton();
+            if (btn) {
+                btn.click();
+                return true;
+            }
+            return false;
+        },
+
+        setupManualOpenWatcher() {
+            document.addEventListener('click', (e) => {
+                const toggleBtn = e.target?.closest?.(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
+                if (toggleBtn) {
+                    this.disablePanelSuppression();
+                    if (Utils.isNewChatPage()) {
+                        setTimeout(() => {
+                            if (this.isOpen()) {
+                                this.cacheOuterPanelSelector();
+                                this.userClosedOnNewChat = false;
+                                this.wasOpenOnNewChat = true;
+                            } else {
+                                this.userClosedOnNewChat = true;
+                                this.wasOpenOnNewChat = false;
+                            }
+                        }, 150);
+                    }
+                }
+            }, true);
+        },
+
+        onRouteOrDomTick(isScriptApplying, isNewChat) {
+            if (isScriptApplying) return;
+
+            if (isNewChat) {
+                this.disablePanelSuppression();
+                if (!this.wasNewChat) {
+                    this.wasNewChat = true;
+                    this.wasOpenOnNewChat = this.isOpen();
+                    this.userClosedOnNewChat = false;
+                    this.pendingAutoCloseUntil = 0;
+                    if (this.wasOpenOnNewChat) this.cacheOuterPanelSelector();
+                } else {
+                    const openNow = this.isOpen();
+                    if (openNow) this.cacheOuterPanelSelector();
+                    if (this.wasOpenOnNewChat && !openNow) {
+                        this.userClosedOnNewChat = true;
+                    }
+                    this.wasOpenOnNewChat = openNow;
+                }
+                return;
+            }
+
+            if (this.wasNewChat) {
+                this.wasNewChat = false;
+                if (this.userClosedOnNewChat) {
+                    this.userClosedOnNewChat = false;
+                    this.pendingAutoCloseUntil = Date.now() + 3000;
+                    this.lastAutoCloseClickAt = 0;
+                    this.enablePanelSuppression();
+                    this.tryPendingAutoClose();
+                    [40, 120, 260, 500, 900, 1500].forEach((delay) => {
+                        setTimeout(() => this.tryPendingAutoClose(), delay);
+                    });
+                }
+            }
+
+            this.tryPendingAutoClose();
+        },
+
+        tryPendingAutoClose() {
+            if (!this.pendingAutoCloseUntil) return;
+            const now = Date.now();
+            if (now > this.pendingAutoCloseUntil) {
+                this.pendingAutoCloseUntil = 0;
+                this.disablePanelSuppression();
+                return;
+            }
+            if (this.isOpen() && now - this.lastAutoCloseClickAt > 200) {
+                if (this.closeIfOpen()) {
+                    this.lastAutoCloseClickAt = now;
+                    setTimeout(() => {
+                        if (!this.isOpen()) {
+                            this.pendingAutoCloseUntil = 0;
+                            this.disablePanelSuppression();
+                        }
+                    }, 250);
+                }
+            }
+        }
+    };
+
     const FeatureToggleManager = {
         findSearchToggle() {
             return document.querySelector(CONSTANTS.SELECTORS.SEARCH_SWITCH) ||
@@ -192,20 +406,15 @@
 
             if (openedRunSettings) {
                 await Utils.sleep(120);
-                const closeOrToggle =
-                    document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN) ||
-                    document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
-                if (closeOrToggle && Utils.isVisible(closeOrToggle)) {
-                    closeOrToggle.click();
-                }
+                RunSettingsPanelManager.closeIfOpen();
             }
 
             return sOk && uOk;
         },
 
         async toggleBothInteractive() {
-            let searchBtn = this.findSearchToggle();
-            let urlBtn = this.findUrlContextToggle();
+            const searchBtn = this.findSearchToggle();
+            const urlBtn = this.findUrlContextToggle();
             if (searchBtn || urlBtn) {
                 const target = !(this.getToggleState(searchBtn) === true || this.getToggleState(urlBtn) === true);
                 if (searchBtn) this.ensureToggleState(searchBtn, target);
@@ -273,7 +482,6 @@
                 textarea.style.opacity = '0.88';
             }
 
-            // Also lock any delete/trash button inside the same System Instructions panel
             const panel = textarea.closest('ms-system-instructions, .cdk-overlay-pane, mat-drawer, aside') || textarea.parentElement?.parentElement;
             if (panel) {
                 const buttons = panel.querySelectorAll('button');
@@ -332,6 +540,7 @@
             }
 
             if (!trigger) return false;
+            RunSettingsPanelManager.cacheOuterPanelSelector();
 
             let updated = false;
             trigger.click();
@@ -345,7 +554,7 @@
                 updated = true;
 
                 const closeBtn = await Utils.waitForCondition(() => {
-                    const btn = document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN);
+                    const btn = document.querySelector(CONSTANTS.SELECTORS.CLOSE_MODAL_BTN);
                     return btn && Utils.isVisible(btn) ? btn : null;
                 }, 1200);
                 if (closeBtn) {
@@ -358,12 +567,7 @@
 
             if (openedRunSettings) {
                 await Utils.sleep(100);
-                const closeOrToggle =
-                    document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN) ||
-                    document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
-                if (closeOrToggle && Utils.isVisible(closeOrToggle)) {
-                    closeOrToggle.click();
-                }
+                RunSettingsPanelManager.closeIfOpen();
             }
 
             return updated;
@@ -399,6 +603,7 @@
                 }
             } finally {
                 this.isApplying = false;
+                RunSettingsPanelManager.onRouteOrDomTick(false, Utils.isNewChatPage());
             }
         }
     };
@@ -593,6 +798,7 @@
     function init() {
         StyleManager.updateFontSize(Storage.getFontSize());
         SystemPromptManager.setupPromptLockGuards();
+        RunSettingsPanelManager.setupManualOpenWatcher();
         setupShortcuts();
 
         let lastUrl = '';
@@ -605,7 +811,11 @@
                 SystemPromptManager.resetForNewRoute();
                 SystemPromptManager.attemptCounts.delete(SystemPromptManager.getCurrentChatToken());
             }
-            if (Utils.isNewChatPage()) {
+
+            const isNewChat = Utils.isNewChatPage();
+            RunSettingsPanelManager.onRouteOrDomTick(SystemPromptManager.isApplying, isNewChat);
+
+            if (isNewChat) {
                 const token = SystemPromptManager.getCurrentChatToken();
                 if (SystemPromptManager.promptDoneToken !== token || SystemPromptManager.toolsDoneToken !== token) {
                     SystemPromptManager.applyOnNewChat();
@@ -616,23 +826,40 @@
         const origPushState = history.pushState;
         history.pushState = function (...args) {
             const ret = origPushState.apply(this, args);
-            setTimeout(tick, 150);
+            tick();
             return ret;
         };
-        window.addEventListener('popstate', () => setTimeout(tick, 150));
+        const origReplaceState = history.replaceState;
+        history.replaceState = function (...args) {
+            const ret = origReplaceState.apply(this, args);
+            tick();
+            return ret;
+        };
+        window.addEventListener('popstate', tick);
 
         let debounceTimer = null;
         const observer = new MutationObserver(() => {
+            // Zero debounce while suppressing auto-save panel flash
+            if (RunSettingsPanelManager.pendingAutoCloseUntil > 0) {
+                tick();
+                return;
+            }
+
             const token = SystemPromptManager.getCurrentChatToken();
+            const isNewChat = Utils.isNewChatPage();
             const needsWork =
                 !document.getElementById(CONSTANTS.SELECTORS.SETTINGS_LINK_ID) ||
                 window.location.href !== lastUrl ||
                 Boolean(SystemPromptManager.findSystemInstructionsTextarea()) ||
-                (Utils.isNewChatPage() && (SystemPromptManager.promptDoneToken !== token || SystemPromptManager.toolsDoneToken !== token));
+                (isNewChat && (
+                    SystemPromptManager.promptDoneToken !== token ||
+                    SystemPromptManager.toolsDoneToken !== token ||
+                    RunSettingsPanelManager.wasOpenOnNewChat !== RunSettingsPanelManager.isOpen()
+                ));
 
             if (needsWork) {
                 clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(tick, 200);
+                debounceTimer = setTimeout(tick, 180);
             }
         });
         observer.observe(document.body, { childList: true, subtree: true });
