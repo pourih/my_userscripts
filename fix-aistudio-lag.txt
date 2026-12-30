@@ -1,0 +1,1 @@
+https://github.com/xgloom/fix-aistudio-lag/raw/refs/heads/main/fix-aistudio-lag-1.0.user.js
