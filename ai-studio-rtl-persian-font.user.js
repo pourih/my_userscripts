@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio RTL & Persian Font Fix
 // @namespace    https://aistudio.google.com/
-// @version      1.0.0
-// @description  Per-block automatic RTL (dir="auto") with LTR code blocks, Persian Vazirmatn font, and RTL input box support in Google AI Studio
+// @version      1.0.2
+// @description  Per-block automatic RTL (dir="auto") with LTR code blocks, Persian Vazirmatn font (including input boxes), and zero full-DOM rescanning
 // @match        https://aistudio.google.com/*
 // @grant        GM_addStyle
 // @license      MIT
@@ -25,7 +25,6 @@
     }
 
     GM_addStyle(`
-        /* Local-first Vazirmatn alias so locally installed copies win when offline/CSP-restricted */
         @font-face {
             font-family: 'Vazirmatn';
             src: local('Vazirmatn'), local('Vazirmatn Regular');
@@ -34,7 +33,7 @@
             font-display: swap;
         }
 
-        /* Chat prose typography (preserves font-size from easy use or AI Studio defaults) */
+        /* Chat prose & all prompt/system textareas (!important overrides Angular Material scoped font rules) */
         ms-cmark-node,
         ms-cmark-node p,
         ms-cmark-node li,
@@ -47,13 +46,11 @@
         ms-cmark-node blockquote,
         ms-cmark-node td,
         ms-cmark-node th,
-        ms-prompt-input-wrapper textarea,
-        textarea[aria-label*="prompt" i],
-        .cdk-overlay-container textarea {
-            font-family: ${PERSIAN_FONT_STACK};
+        textarea,
+        [contenteditable="true"] {
+            font-family: ${PERSIAN_FONT_STACK} !important;
         }
 
-        /* Per-block automatic direction & comfortable Persian line-height */
         ms-cmark-node p,
         ms-cmark-node li,
         ms-cmark-node h1,
@@ -70,29 +67,26 @@
             line-height: 1.75;
         }
 
-        /* Input boxes: auto-align as you type Persian or English */
-        ms-prompt-input-wrapper textarea,
-        textarea[aria-label*="prompt" i],
-        .cdk-overlay-container textarea {
-            unicode-bidi: plaintext;
-            text-align: start;
+        textarea,
+        [contenteditable="true"] {
+            unicode-bidi: plaintext !important;
+            text-align: start !important;
             line-height: 1.65;
         }
 
-        /* Keep code blocks & inline code strictly LTR and monospace */
         ms-cmark-node pre,
         ms-cmark-node code,
         ms-cmark-node kbd,
         ms-cmark-node samp,
         ms-code-block,
-        ms-code-block * {
+        ms-code-block *,
+        ms-code-block textarea {
             direction: ltr !important;
             unicode-bidi: isolate !important;
             text-align: left !important;
             font-family: ${MONO_FONT_STACK} !important;
         }
 
-        /* Keep Material UI icons untouched */
         .material-symbols-outlined,
         .material-icons,
         .google-symbols,
@@ -114,23 +108,29 @@
         'ms-cmark-node blockquote',
         'ms-cmark-node td',
         'ms-cmark-node th',
-        'ms-prompt-input-wrapper textarea',
-        'textarea[aria-label*="prompt" i]',
-        '.cdk-overlay-container textarea'
+        'textarea',
+        '[contenteditable="true"]'
     ].join(', ');
 
     const CODE_SELECTOR = 'ms-cmark-node pre, ms-cmark-node code, ms-code-block';
 
-    function applyDirAttributes() {
-        const proseNodes = document.querySelectorAll(PROSE_SELECTOR);
+    function applyDirToSubtree(root) {
+        if (!root || root.nodeType !== 1) return;
+
+        if (root.matches && root.matches(CODE_SELECTOR)) {
+            if (root.getAttribute('dir') !== 'ltr') root.setAttribute('dir', 'ltr');
+        } else if (root.matches && root.matches(PROSE_SELECTOR) && !root.closest('pre, code, ms-code-block')) {
+            if (root.getAttribute('dir') !== 'auto') root.setAttribute('dir', 'auto');
+        }
+
+        const proseNodes = root.querySelectorAll(PROSE_SELECTOR);
         for (const el of proseNodes) {
-            if (el.closest('pre, code, ms-code-block')) continue;
-            if (el.getAttribute('dir') !== 'auto') {
+            if (!el.closest('pre, code, ms-code-block') && el.getAttribute('dir') !== 'auto') {
                 el.setAttribute('dir', 'auto');
             }
         }
 
-        const codeNodes = document.querySelectorAll(CODE_SELECTOR);
+        const codeNodes = root.querySelectorAll(CODE_SELECTOR);
         for (const el of codeNodes) {
             if (el.getAttribute('dir') !== 'ltr') {
                 el.setAttribute('dir', 'ltr');
@@ -138,25 +138,34 @@
         }
     }
 
-    let rafPending = false;
-    function scheduleApply() {
-        if (rafPending) return;
-        rafPending = true;
-        requestAnimationFrame(() => {
-            rafPending = false;
-            applyDirAttributes();
-        });
-    }
-
     function init() {
         injectGoogleFont();
-        applyDirAttributes();
+        applyDirToSubtree(document.body);
 
-        const observer = new MutationObserver(scheduleApply);
+        const pendingRoots = new Set();
+        let rafPending = false;
+
+        const observer = new MutationObserver((mutations) => {
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (node.nodeType === 1) pendingRoots.add(node);
+                }
+            }
+            if (pendingRoots.size > 0 && !rafPending) {
+                rafPending = true;
+                requestAnimationFrame(() => {
+                    rafPending = false;
+                    for (const root of pendingRoots) {
+                        applyDirToSubtree(root);
+                    }
+                    pendingRoots.clear();
+                });
+            }
+        });
         observer.observe(document.body, { childList: true, subtree: true });
 
         document.addEventListener('input', (e) => {
-            if (e.target && e.target.tagName === 'TEXTAREA') {
+            if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) && e.target.getAttribute('dir') !== 'auto') {
                 e.target.setAttribute('dir', 'auto');
             }
         }, true);
