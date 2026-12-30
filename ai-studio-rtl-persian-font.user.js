@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio RTL & Persian Font Fix
 // @namespace    https://aistudio.google.com/
-// @version      1.0.2
-// @description  Per-block automatic RTL (dir="auto") with LTR code blocks, Persian Vazirmatn font (including input boxes), and zero full-DOM rescanning
+// @version      1.0.4
+// @description  Per-block automatic RTL (dir="auto") with LTR code blocks, Persian Vazirmatn font (chat, inputs, v3 header titles & sidebar), and zero full-DOM rescanning
 // @match        https://aistudio.google.com/*
 // @grant        GM_addStyle
 // @license      MIT
@@ -13,6 +13,7 @@
 
     const FONT_LINK_ID = 'aistudio-vazirmatn-font-link';
     const PERSIAN_FONT_STACK = "'Vazirmatn', 'Noto Naskh Arabic', 'Tahoma', system-ui, -apple-system, sans-serif";
+    const UI_PERSIAN_FALLBACK_STACK = "'Inter', 'Google Sans', 'Roboto', 'Vazirmatn', 'Noto Naskh Arabic', 'Tahoma', system-ui, sans-serif";
     const MONO_FONT_STACK = "'JetBrains Mono', 'Fira Code', 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
     function injectGoogleFont() {
@@ -33,7 +34,13 @@
             font-display: swap;
         }
 
-        /* Chat prose & all prompt/system textareas (!important overrides Angular Material scoped font rules) */
+        /* Global UI fallback: Latin stays Inter/Roboto, any Persian text in v3 headers, titles, buttons & sidebar falls back to Vazirmatn */
+        body,
+        h1, h2, h3, h4, h5, p, span, a, label, button, input, li, td, th {
+            font-family: ${UI_PERSIAN_FALLBACK_STACK} !important;
+        }
+
+        /* Chat prose & all textareas use Vazirmatn directly */
         ms-cmark-node,
         ms-cmark-node p,
         ms-cmark-node li,
@@ -68,12 +75,20 @@
         }
 
         textarea,
-        [contenteditable="true"] {
+        input[type="text"],
+        input:not([type]),
+        [contenteditable="true"],
+        [class*="title" i]:not(mat-icon):not(.material-symbols-outlined):not(.google-symbols) {
             unicode-bidi: plaintext !important;
             text-align: start !important;
+        }
+
+        textarea,
+        [contenteditable="true"] {
             line-height: 1.65;
         }
 
+        /* Keep code blocks & inline code strictly LTR and monospace */
         ms-cmark-node pre,
         ms-cmark-node code,
         ms-cmark-node kbd,
@@ -87,10 +102,14 @@
             font-family: ${MONO_FONT_STACK} !important;
         }
 
+        /* Restore Material icon fonts (must stay below global rule) */
         .material-symbols-outlined,
         .material-icons,
         .google-symbols,
-        mat-icon {
+        mat-icon,
+        mat-icon *,
+        .mat-icon,
+        .mat-icon * {
             font-family: 'Material Symbols Outlined', 'Material Icons', 'Google Symbols' !important;
             direction: ltr !important;
         }
@@ -109,7 +128,10 @@
         'ms-cmark-node td',
         'ms-cmark-node th',
         'textarea',
-        '[contenteditable="true"]'
+        'input[type="text"]',
+        'input:not([type])',
+        '[contenteditable="true"]',
+        '[class*="title" i]:not(mat-icon):not(.material-symbols-outlined):not(.google-symbols)'
     ].join(', ');
 
     const CODE_SELECTOR = 'ms-cmark-node pre, ms-cmark-node code, ms-code-block';
@@ -119,13 +141,13 @@
 
         if (root.matches && root.matches(CODE_SELECTOR)) {
             if (root.getAttribute('dir') !== 'ltr') root.setAttribute('dir', 'ltr');
-        } else if (root.matches && root.matches(PROSE_SELECTOR) && !root.closest('pre, code, ms-code-block')) {
+        } else if (root.matches && root.matches(PROSE_SELECTOR) && !root.closest('pre, code, ms-code-block, mat-icon')) {
             if (root.getAttribute('dir') !== 'auto') root.setAttribute('dir', 'auto');
         }
 
         const proseNodes = root.querySelectorAll(PROSE_SELECTOR);
         for (const el of proseNodes) {
-            if (!el.closest('pre, code, ms-code-block') && el.getAttribute('dir') !== 'auto') {
+            if (!el.closest('pre, code, ms-code-block, mat-icon') && el.getAttribute('dir') !== 'auto') {
                 el.setAttribute('dir', 'auto');
             }
         }
@@ -165,7 +187,7 @@
         observer.observe(document.body, { childList: true, subtree: true });
 
         document.addEventListener('input', (e) => {
-            if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) && e.target.getAttribute('dir') !== 'auto') {
+            if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.isContentEditable) && e.target.getAttribute('dir') !== 'auto') {
                 e.target.setAttribute('dir', 'auto');
             }
         }, true);
