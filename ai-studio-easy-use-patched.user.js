@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google AI Studio easy use (Patched)
 // @namespace    https://github.com/greenzorro/ai-studio-easy-use
-// @version      1.2.4-patched
-// @description  Auto-fill hardcoded system prompt, auto-enable Grounding/URL Context (including mobile drawer fallback), set prose font size, and add shortcuts
+// @version      1.2.10-patched
+// @description  Auto-fill and lock hardcoded system prompt on Playground/New Chat, reliably auto-enable Grounding & URL Context, set prose font size, and add shortcuts
 // @author       greenzorro (patched per user spec)
 // @match        https://aistudio.google.com/*
 // @grant        none
@@ -30,17 +30,13 @@
         SELECTORS: {
             NAV_LIST: 'ms-nav-items-v2, ms-nav, nav',
             SYSTEM_PROMPT_BTN: 'button[aria-label="System instructions"]',
-            SYSTEM_PROMPT_TEXTAREA: '.cdk-overlay-container textarea',
-            CLOSE_PANEL_BTN: 'button[aria-label="Close panel"], .cdk-overlay-container button[aria-label*="Close" i]',
             RUN_SETTINGS_TOGGLE_BTN: 'button[aria-label*="run settings" i], button[aria-label*="settings panel" i]',
-            NEW_CHAT_BTN: 'a[href="/prompts/new_chat"], button[aria-label*="New chat" i]',
-            TOGGLE_DESCRIPTION: '.item-description',
+            CLOSE_PANEL_BTN: 'button[aria-label="Close panel"], .cdk-overlay-container button[aria-label*="Close" i]',
+            NEW_CHAT_BTN: 'a[href$="/prompts/new_chat"], button[aria-label*="New chat" i]',
+            SEARCH_SWITCH: 'button[role="switch"][aria-label="Grounding with Google Search"]',
+            URL_CONTEXT_SWITCH: 'button[role="switch"][aria-label="Browse the url context"]',
             STYLE_ID: 'ai-studio-easy-use-font-style',
             SETTINGS_LINK_ID: 'easy-use-settings-link'
-        },
-        TOGGLE_LABELS: {
-            GROUNDING: 'Grounding with Google Search',
-            URL_CONTEXT: 'Browse the url context'
         }
     };
 
@@ -53,27 +49,20 @@
             return rect.width > 0 && rect.height > 0;
         },
 
-        async waitForElement(selector, timeoutMs = 2500, root = document) {
-            const start = Date.now();
-            while (Date.now() - start < timeoutMs) {
-                const el = root.querySelector(selector);
-                if (el && this.isVisible(el)) return el;
-                await this.sleep(75);
-            }
-            return null;
-        },
-
         async waitForCondition(fn, timeoutMs = 2500) {
             const start = Date.now();
             while (Date.now() - start < timeoutMs) {
                 const result = fn();
                 if (result) return result;
-                await this.sleep(75);
+                await this.sleep(80);
             }
             return null;
         },
 
         setNativeTextareaValue(textarea, value) {
+            const wasReadOnly = textarea.readOnly;
+            if (wasReadOnly) textarea.readOnly = false;
+
             const proto = window.HTMLTextAreaElement.prototype;
             const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
             if (descriptor && descriptor.set) {
@@ -83,6 +72,15 @@
             }
             textarea.dispatchEvent(new Event('input', { bubbles: true }));
             textarea.dispatchEvent(new Event('change', { bubbles: true }));
+
+            if (wasReadOnly) textarea.readOnly = true;
+        },
+
+        isNewChatPage() {
+            const path = window.location.pathname;
+            if (window.location.href.includes('new_chat')) return true;
+            if (/^\/(u\/\d+\/)?(prompts\/?|playground\/?)?$/.test(path)) return true;
+            return !/\/prompts\/[a-zA-Z0-9_-]{8,}/.test(path) && document.querySelectorAll('ms-chat-turn').length === 0;
         }
     };
 
@@ -99,76 +97,100 @@
     };
 
     const StyleManager = {
+        lastAppliedCss: '',
+
         updateFontSize(sizeKey) {
             const fontSize = CONSTANTS.FONT_SIZES[sizeKey] || CONSTANTS.FONT_SIZES[CONSTANTS.DEFAULTS.FONT_SIZE];
-            let styleEl = document.getElementById(CONSTANTS.SELECTORS.STYLE_ID);
-            if (!styleEl) {
-                styleEl = document.createElement('style');
-                styleEl.id = CONSTANTS.SELECTORS.STYLE_ID;
-                document.head.appendChild(styleEl);
-            }
-            // Apply to prose blocks only; exclude code/pre so monospace sizing stays intact
-            styleEl.textContent = `
+            const nextCss = `
                 ms-cmark-node p,
                 ms-cmark-node li,
                 ms-cmark-node blockquote {
                     font-size: ${fontSize} !important;
                 }
             `;
+            let styleEl = document.getElementById(CONSTANTS.SELECTORS.STYLE_ID);
+            if (styleEl && this.lastAppliedCss === nextCss) return;
+
+            if (!styleEl) {
+                styleEl = document.createElement('style');
+                styleEl.id = CONSTANTS.SELECTORS.STYLE_ID;
+                document.head.appendChild(styleEl);
+            }
+            styleEl.textContent = nextCss;
+            this.lastAppliedCss = nextCss;
         }
     };
 
     const FeatureToggleManager = {
-        findToggleButton(labelText) {
-            const descriptions = Array.from(document.querySelectorAll(CONSTANTS.SELECTORS.TOGGLE_DESCRIPTION));
-            const match = descriptions.find((el) => el.textContent && el.textContent.includes(labelText));
-            if (!match) return null;
-
-            const container = match.closest('.settings-item, ms-browse-as-a-tool-toggle, ms-grounding-with-google-search-toggle, .item-wrapper, div');
-            if (!container) return null;
-
-            return container.querySelector('button[role="switch"], mat-slide-toggle button, input[type="checkbox"]');
+        findSearchToggle() {
+            return document.querySelector(CONSTANTS.SELECTORS.SEARCH_SWITCH) ||
+                document.querySelector('button[role="switch"][aria-label*="Grounding with Google Search" i]');
         },
 
-        ensureToggleState(labelText, targetEnabled) {
-            const toggle = this.findToggleButton(labelText);
-            if (!toggle) return false;
+        findUrlContextToggle() {
+            return document.querySelector(CONSTANTS.SELECTORS.URL_CONTEXT_SWITCH) ||
+                document.querySelector('button[role="switch"][aria-label*="url context" i]');
+        },
 
-            const isChecked =
-                toggle.getAttribute('aria-checked') === 'true' ||
-                toggle.classList.contains('mat-mdc-slide-toggle-checked') ||
-                toggle.checked === true;
+        expandToolsAccordionIfCollapsed() {
+            const headers = document.querySelectorAll('button.settings-group-header, button[class*="settings-group-header"]');
+            for (const btn of headers) {
+                const text = (btn.textContent || '').trim();
+                if (/^Tools\b/i.test(text) && /expand_more/i.test(text) && Utils.isVisible(btn)) {
+                    btn.click();
+                    return true;
+                }
+            }
+            return false;
+        },
 
-            if ((targetEnabled && !isChecked) || (!targetEnabled && isChecked)) {
-                toggle.click();
+        getToggleState(button) {
+            if (!button) return null;
+            const ariaChecked = button.getAttribute('aria-checked');
+            if (ariaChecked === 'true') return true;
+            if (ariaChecked === 'false') return false;
+            return null;
+        },
+
+        ensureToggleState(button, targetEnabled) {
+            if (!button) return false;
+            const current = this.getToggleState(button);
+            if (current === null) return false;
+            if (current !== targetEnabled) {
+                button.click();
             }
             return true;
         },
 
         async applyDefaultToggles(enableAll = true) {
-            let openedDrawerByScript = false;
+            let openedRunSettings = false;
+            let searchBtn = this.findSearchToggle();
+            let urlBtn = this.findUrlContextToggle();
 
-            // If toggles aren't currently in DOM (typical on narrow/mobile screens), open Run Settings briefly
-            let hasGrounding = this.findToggleButton(CONSTANTS.TOGGLE_LABELS.GROUNDING);
-            if (!hasGrounding) {
+            if (!searchBtn || !urlBtn) {
                 const drawerToggle = document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
                 if (drawerToggle && Utils.isVisible(drawerToggle)) {
                     drawerToggle.click();
-                    openedDrawerByScript = true;
-                    hasGrounding = await Utils.waitForCondition(
-                        () => this.findToggleButton(CONSTANTS.TOGGLE_LABELS.GROUNDING),
-                        2500
-                    );
+                    openedRunSettings = true;
+                    await Utils.waitForCondition(() => this.findSearchToggle() && this.findUrlContextToggle(), 2000);
+                    searchBtn = this.findSearchToggle();
+                    urlBtn = this.findUrlContextToggle();
                 }
             }
 
-            if (hasGrounding) {
-                this.ensureToggleState(CONSTANTS.TOGGLE_LABELS.GROUNDING, enableAll);
-                await Utils.sleep(100);
-                this.ensureToggleState(CONSTANTS.TOGGLE_LABELS.URL_CONTEXT, enableAll);
+            if (!searchBtn || !urlBtn) return false;
+
+            if (!Utils.isVisible(searchBtn) || !Utils.isVisible(urlBtn)) {
+                if (this.expandToolsAccordionIfCollapsed()) {
+                    await Utils.sleep(120);
+                }
             }
 
-            if (openedDrawerByScript) {
+            const sOk = this.ensureToggleState(searchBtn, enableAll);
+            await Utils.sleep(100);
+            const uOk = this.ensureToggleState(urlBtn, enableAll);
+
+            if (openedRunSettings) {
                 await Utils.sleep(120);
                 const closeOrToggle =
                     document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN) ||
@@ -177,59 +199,204 @@
                     closeOrToggle.click();
                 }
             }
+
+            return sOk && uOk;
         },
 
         async toggleBothInteractive() {
-            const groundingBtn = this.findToggleButton(CONSTANTS.TOGGLE_LABELS.GROUNDING);
-            const currentlyOn = groundingBtn && groundingBtn.getAttribute('aria-checked') === 'true';
-            await this.applyDefaultToggles(!currentlyOn);
+            let searchBtn = this.findSearchToggle();
+            let urlBtn = this.findUrlContextToggle();
+            if (searchBtn || urlBtn) {
+                const target = !(this.getToggleState(searchBtn) === true || this.getToggleState(urlBtn) === true);
+                if (searchBtn) this.ensureToggleState(searchBtn, target);
+                if (urlBtn) this.ensureToggleState(urlBtn, target);
+                return;
+            }
+            await this.applyDefaultToggles(true);
         }
     };
 
     const SystemPromptManager = {
         isApplying: false,
-        lastAppliedChatToken: null,
+        promptDoneToken: null,
+        toolsDoneToken: null,
+        lastAttemptAt: 0,
+        attemptCounts: new Map(),
 
         getCurrentChatToken() {
             return window.location.pathname + window.location.search;
         },
 
-        async applyOnNewChat(force = false) {
-            const url = window.location.href;
-            if (!url.includes('new_chat')) {
-                this.lastAppliedChatToken = null;
+        resetForNewRoute() {
+            this.promptDoneToken = null;
+            this.toolsDoneToken = null;
+        },
+
+        findSystemInstructionsTrigger() {
+            const btn = document.querySelector(CONSTANTS.SELECTORS.SYSTEM_PROMPT_BTN);
+            if (btn && Utils.isVisible(btn)) return btn;
+            return null;
+        },
+
+        isSystemInstructionsTextarea(el) {
+            if (!el || el.tagName !== 'TEXTAREA') return false;
+            if (el.closest('#easy-use-modal-backdrop')) return false;
+            if (el.matches('ms-system-instructions textarea, textarea[aria-label*="System instructions" i]')) return true;
+
+            const panel = el.closest('.cdk-overlay-container, mat-drawer, aside');
+            if (!panel) return false;
+            return /System instructions/i.test(panel.textContent || '');
+        },
+
+        findSystemInstructionsTextarea() {
+            const candidates = document.querySelectorAll(
+                'ms-system-instructions textarea, textarea[aria-label*="System instructions" i], .cdk-overlay-container textarea, textarea[placeholder*="instructions" i]'
+            );
+            for (const el of candidates) {
+                if (Utils.isVisible(el) && this.isSystemInstructionsTextarea(el)) return el;
+            }
+            return null;
+        },
+
+        lockSystemInstructionsPanel() {
+            const textarea = this.findSystemInstructionsTextarea();
+            if (!textarea) return;
+
+            if (textarea.value !== CONSTANTS.HARDCODED_SYSTEM_PROMPT) {
+                Utils.setNativeTextareaValue(textarea, CONSTANTS.HARDCODED_SYSTEM_PROMPT);
+            }
+            if (!textarea.readOnly) {
+                textarea.readOnly = true;
+                textarea.setAttribute('aria-readonly', 'true');
+                textarea.title = 'Locked by Easy Use';
+                textarea.style.cursor = 'not-allowed';
+                textarea.style.opacity = '0.88';
+            }
+
+            // Also lock any delete/trash button inside the same System Instructions panel
+            const panel = textarea.closest('ms-system-instructions, .cdk-overlay-pane, mat-drawer, aside') || textarea.parentElement?.parentElement;
+            if (panel) {
+                const buttons = panel.querySelectorAll('button');
+                for (const btn of buttons) {
+                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    const iconText = (btn.textContent || '').trim().toLowerCase();
+                    if (/delete|clear|remove/.test(aria) || /^delete(_outline)?$/.test(iconText)) {
+                        btn.disabled = true;
+                        btn.title = 'Locked by Easy Use';
+                        btn.style.pointerEvents = 'none';
+                        btn.style.opacity = '0.35';
+                    }
+                }
+            }
+        },
+
+        setupPromptLockGuards() {
+            const blockEdit = (e) => {
+                if (this.isSystemInstructionsTextarea(e.target)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.lockSystemInstructionsPanel();
+                }
+            };
+
+            document.addEventListener('beforeinput', blockEdit, true);
+            document.addEventListener('paste', blockEdit, true);
+            document.addEventListener('drop', blockEdit, true);
+
+            document.addEventListener('focusin', (e) => {
+                if (this.isSystemInstructionsTextarea(e.target)) {
+                    this.lockSystemInstructionsPanel();
+                }
+            }, true);
+
+            document.addEventListener('click', (e) => {
+                const trigger = e.target?.closest?.(CONSTANTS.SELECTORS.SYSTEM_PROMPT_BTN);
+                if (trigger) {
+                    setTimeout(() => this.lockSystemInstructionsPanel(), 120);
+                    setTimeout(() => this.lockSystemInstructionsPanel(), 350);
+                }
+            }, true);
+        },
+
+        async applySystemPromptOnly() {
+            let openedRunSettings = false;
+            let trigger = this.findSystemInstructionsTrigger();
+
+            if (!trigger) {
+                const drawerToggle = document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
+                if (drawerToggle && Utils.isVisible(drawerToggle)) {
+                    drawerToggle.click();
+                    openedRunSettings = true;
+                    trigger = await Utils.waitForCondition(() => this.findSystemInstructionsTrigger(), 2000);
+                }
+            }
+
+            if (!trigger) return false;
+
+            let updated = false;
+            trigger.click();
+            const textarea = await Utils.waitForCondition(() => this.findSystemInstructionsTextarea(), 2500);
+            if (textarea) {
+                if (textarea.value !== CONSTANTS.HARDCODED_SYSTEM_PROMPT) {
+                    Utils.setNativeTextareaValue(textarea, CONSTANTS.HARDCODED_SYSTEM_PROMPT);
+                    await Utils.sleep(180);
+                }
+                this.lockSystemInstructionsPanel();
+                updated = true;
+
+                const closeBtn = await Utils.waitForCondition(() => {
+                    const btn = document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN);
+                    return btn && Utils.isVisible(btn) ? btn : null;
+                }, 1200);
+                if (closeBtn) {
+                    closeBtn.click();
+                    await Utils.sleep(120);
+                } else {
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                }
+            }
+
+            if (openedRunSettings) {
+                await Utils.sleep(100);
+                const closeOrToggle =
+                    document.querySelector(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN) ||
+                    document.querySelector(CONSTANTS.SELECTORS.RUN_SETTINGS_TOGGLE_BTN);
+                if (closeOrToggle && Utils.isVisible(closeOrToggle)) {
+                    closeOrToggle.click();
+                }
+            }
+
+            return updated;
+        },
+
+        async applyOnNewChat() {
+            if (!Utils.isNewChatPage()) {
+                this.resetForNewRoute();
                 return;
             }
 
             const token = this.getCurrentChatToken();
-            if (!force && (this.isApplying || this.lastAppliedChatToken === token)) {
-                return;
-            }
+            if (this.promptDoneToken === token && this.toolsDoneToken === token) return;
+            if (this.isApplying) return;
+
+            const attempts = this.attemptCounts.get(token) || 0;
+            if (attempts >= 12) return;
+            const now = Date.now();
+            if (now - this.lastAttemptAt < 700) return;
 
             this.isApplying = true;
+            this.lastAttemptAt = now;
+            this.attemptCounts.set(token, attempts + 1);
+
             try {
-                const sysBtn = await Utils.waitForElement(CONSTANTS.SELECTORS.SYSTEM_PROMPT_BTN, 3000);
-                if (!sysBtn) return;
-
-                sysBtn.click();
-                const textarea = await Utils.waitForElement(CONSTANTS.SELECTORS.SYSTEM_PROMPT_TEXTAREA, 2500);
-                if (textarea) {
-                    if (textarea.value !== CONSTANTS.HARDCODED_SYSTEM_PROMPT) {
-                        Utils.setNativeTextareaValue(textarea, CONSTANTS.HARDCODED_SYSTEM_PROMPT);
-                        await Utils.sleep(180);
-                    }
-                    this.lastAppliedChatToken = token;
+                if (this.promptDoneToken !== token) {
+                    const ok = await this.applySystemPromptOnly();
+                    if (ok) this.promptDoneToken = token;
                 }
-
-                const closeBtn = await Utils.waitForElement(CONSTANTS.SELECTORS.CLOSE_PANEL_BTN, 1500);
-                if (closeBtn) {
-                    closeBtn.click();
-                    await Utils.sleep(150);
-                } else {
-                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                if (this.toolsDoneToken !== token) {
+                    const ok = await FeatureToggleManager.applyDefaultToggles(true);
+                    if (ok) this.toolsDoneToken = token;
                 }
-
-                await FeatureToggleManager.applyDefaultToggles(true);
             } finally {
                 this.isApplying = false;
             }
@@ -272,20 +439,11 @@
 
             const title = document.createElement('h3');
             title.textContent = 'Easy Use Settings';
-            Object.assign(title.style, {
-                margin: '0 0 14px 0',
-                fontSize: '17px',
-                fontWeight: '600'
-            });
+            Object.assign(title.style, { margin: '0 0 14px 0', fontSize: '17px', fontWeight: '600' });
 
             const promptLabel = document.createElement('label');
             promptLabel.textContent = 'Hardcoded System Prompt (read-only)';
-            Object.assign(promptLabel.style, {
-                display: 'block',
-                fontSize: '13px',
-                marginBottom: '6px',
-                color: '#c4c7c5'
-            });
+            Object.assign(promptLabel.style, { display: 'block', fontSize: '13px', marginBottom: '6px', color: '#c4c7c5' });
 
             const promptPreview = document.createElement('textarea');
             promptPreview.value = CONSTANTS.HARDCODED_SYSTEM_PROMPT;
@@ -307,12 +465,7 @@
 
             const fontLabel = document.createElement('label');
             fontLabel.textContent = 'Chat Prose Font Size';
-            Object.assign(fontLabel.style, {
-                display: 'block',
-                fontSize: '13px',
-                marginBottom: '6px',
-                color: '#c4c7c5'
-            });
+            Object.assign(fontLabel.style, { display: 'block', fontSize: '13px', marginBottom: '6px', color: '#c4c7c5' });
 
             const fontSelect = document.createElement('select');
             Object.assign(fontSelect.style, {
@@ -337,11 +490,7 @@
             });
 
             const btnRow = document.createElement('div');
-            Object.assign(btnRow.style, {
-                display: 'flex',
-                justifyContent: 'flex-end',
-                gap: '10px'
-            });
+            Object.assign(btnRow.style, { display: 'flex', justifyContent: 'flex-end', gap: '10px' });
 
             const cancelBtn = document.createElement('button');
             cancelBtn.type = 'button';
@@ -416,63 +565,79 @@
     }
 
     function setupShortcuts() {
-        document.addEventListener('keydown', (e) => {
+        window.addEventListener('keydown', (e) => {
             const isMod = e.ctrlKey || e.metaKey;
             if (!isMod || e.altKey || e.shiftKey) return;
 
             const key = e.key.toLowerCase();
             if (key === 'i') {
                 e.preventDefault();
+                e.stopPropagation();
                 FeatureToggleManager.toggleBothInteractive();
             } else if (key === 'j') {
                 e.preventDefault();
+                e.stopPropagation();
+                SystemPromptManager.resetForNewRoute();
                 const newChat = document.querySelector(CONSTANTS.SELECTORS.NEW_CHAT_BTN);
                 if (newChat) {
-                    SystemPromptManager.lastAppliedChatToken = null;
                     newChat.click();
                 } else {
-                    window.location.href = 'https://aistudio.google.com/prompts/new_chat';
+                    const m = window.location.pathname.match(/^\/u\/\d+/);
+                    const prefix = m ? m[0] : '';
+                    window.location.href = `https://aistudio.google.com${prefix}/prompts/new_chat`;
                 }
             }
-        });
+        }, { capture: true });
     }
 
     function init() {
         StyleManager.updateFontSize(Storage.getFontSize());
+        SystemPromptManager.setupPromptLockGuards();
         setupShortcuts();
 
-        let lastUrl = window.location.href;
-        const onDomOrRouteUpdate = () => {
+        let lastUrl = '';
+        const tick = () => {
             ensureSettingsMenuLink();
-            StyleManager.updateFontSize(Storage.getFontSize());
+            SystemPromptManager.lockSystemInstructionsPanel();
 
             if (window.location.href !== lastUrl) {
                 lastUrl = window.location.href;
-                SystemPromptManager.lastAppliedChatToken = null;
+                SystemPromptManager.resetForNewRoute();
+                SystemPromptManager.attemptCounts.delete(SystemPromptManager.getCurrentChatToken());
             }
-            if (window.location.href.includes('new_chat')) {
-                SystemPromptManager.applyOnNewChat();
+            if (Utils.isNewChatPage()) {
+                const token = SystemPromptManager.getCurrentChatToken();
+                if (SystemPromptManager.promptDoneToken !== token || SystemPromptManager.toolsDoneToken !== token) {
+                    SystemPromptManager.applyOnNewChat();
+                }
             }
         };
 
-        // Hook SPA history changes
         const origPushState = history.pushState;
         history.pushState = function (...args) {
             const ret = origPushState.apply(this, args);
-            setTimeout(onDomOrRouteUpdate, 100);
+            setTimeout(tick, 150);
             return ret;
         };
-        window.addEventListener('popstate', () => setTimeout(onDomOrRouteUpdate, 100));
+        window.addEventListener('popstate', () => setTimeout(tick, 150));
 
-        // Watch Angular hydration & navigation updates
         let debounceTimer = null;
         const observer = new MutationObserver(() => {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(onDomOrRouteUpdate, 200);
+            const token = SystemPromptManager.getCurrentChatToken();
+            const needsWork =
+                !document.getElementById(CONSTANTS.SELECTORS.SETTINGS_LINK_ID) ||
+                window.location.href !== lastUrl ||
+                Boolean(SystemPromptManager.findSystemInstructionsTextarea()) ||
+                (Utils.isNewChatPage() && (SystemPromptManager.promptDoneToken !== token || SystemPromptManager.toolsDoneToken !== token));
+
+            if (needsWork) {
+                clearTimeout(debounceTimer);
+                debounceTimer = setTimeout(tick, 200);
+            }
         });
         observer.observe(document.body, { childList: true, subtree: true });
 
-        onDomOrRouteUpdate();
+        tick();
     }
 
     if (document.readyState === 'loading') {
