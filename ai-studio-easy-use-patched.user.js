@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio easy use (Patched)
 // @namespace    https://github.com/greenzorro/ai-studio-easy-use
-// @version      1.2.13-patched
+// @version      1.2.14-patched
 // @description  Auto-fill & lock hardcoded system prompt, enable Grounding & URL Context, suppress Run Settings flash after auto-save, set prose font size, and add shortcuts
 // @author       greenzorro (patched per user spec)
 // @match        https://aistudio.google.com/*
@@ -13,7 +13,7 @@
     'use strict';
 
     const CONSTANTS = {
-        HARDCODED_SYSTEM_PROMPT: 'Optimize your responses to hit the sweet spot between being concise and being easy to understand.',
+        HARDCODED_SYSTEM_PROMPT: 'Optimize your responses to hit the sweet spot between being concise and being easy to understand. Do not use em dashes.',
         STORAGE_KEYS: {
             FONT_SIZE: 'aiStudioFontSize'
         },
